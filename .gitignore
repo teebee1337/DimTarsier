@@ -1,0 +1,5 @@
+.theos/
+packages/
+_build.py
+.DS_Store
+*.deb
