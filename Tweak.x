@@ -54,6 +54,7 @@ static BOOL gCleanScreenshots = YES;
 static BOOL gShakeToDisable = YES;
 static BOOL gDisableDuringCalls = YES;
 static BOOL gAutoNightShift = NO;
+static NSInteger gCCMeshCycleMask = 0;
 static NSDictionary *gAppRules = nil;
 
 // Runtime state (main thread)
@@ -94,17 +95,25 @@ static dispatch_source_t gPixelShiftTimer = nil;
 static NSInteger gPixelShiftTimerInterval = 0;
 static dispatch_source_t gTriggerTimer = nil;
 static NSInteger gTriggerTimerInterval = 0;
+static dispatch_source_t gScheduleTimer = nil;
+static NSInteger gScheduleTimerStart = -1;
+static NSInteger gScheduleTimerEnd = -1;
 static CMMotionManager *gMotionManager = nil;
 static dispatch_queue_t gShakeQueue = nil;
 static dispatch_source_t gShakeTimer = nil;
 static CFTimeInterval gLastShakeSpikeTime = 0.0;
 static NSInteger gShakeSpikeCount = 0;
+static double gShakeLastSignX = 0.0;
+static double gShakeLastSignY = 0.0;
+static double gShakeLastSignZ = 0.0;
 
 static void dt_updateStateAndOverlay(void);
 static void dt_applyVisualSettings(void);
 static void dt_updateTimers(void);
 static void dt_handleToggleRequest(void);
 static void dt_handleSetActiveRequest(BOOL target);
+static void dt_handleCycleMeshRequest(void);
+static void dt_publishMeshState(void);
 
 #pragma mark - Dynamic Overlay Window Subclass (PAC-safe, zero touch interference)
 
@@ -276,6 +285,30 @@ static BOOL dt_isWithinNightSchedule(void) {
     }
 }
 
+static NSTimeInterval dt_secondsUntilNextScheduleBoundary(void) {
+    if (!gScheduleEnabled) return 0.0;
+    NSInteger start = gScheduleStartMinutes;
+    NSInteger end = gScheduleEndMinutes;
+    if (start == end) return 0.0;
+
+    NSDate *now = [NSDate date];
+    NSCalendar *cal = [NSCalendar currentCalendar];
+    NSDateComponents *comps = [cal components:(NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay | NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond) fromDate:now];
+    NSInteger nowSec = comps.hour * 3600 + comps.minute * 60 + comps.second;
+    NSInteger startSec = start * 60;
+    NSInteger endSec = end * 60;
+    NSInteger best = 24 * 3600 + 1;
+
+    NSInteger boundaries[2] = { startSec, endSec };
+    for (NSInteger i = 0; i < 2; i++) {
+        NSInteger delta = boundaries[i] - nowSec;
+        if (delta <= 0) delta += 24 * 3600;
+        if (delta < best) best = delta;
+    }
+    if (best <= 0 || best > 24 * 3600) return 0.0;
+    return (NSTimeInterval)best;
+}
+
 static BOOL dt_isNightShiftActive(void) {
     if (!gBlueLightClient) {
         Class cls = objc_getClass("CBBlueLightClient");
@@ -324,6 +357,26 @@ static NSInteger dt_currentAppRule(void) {
     return (rule == DTAppRuleOff || rule == DTAppRuleOn) ? rule : DTAppRuleDefault;
 }
 
+static BOOL dt_tuCallIsLive(id call) {
+    if (!call) return NO;
+    SEL endedSel = sel_registerName("hasEnded");
+    if ([call respondsToSelector:endedSel] &&
+        ((BOOL (*)(id, SEL))objc_msgSend)(call, endedSel)) {
+        return NO;
+    }
+    SEL statusSel = sel_registerName("status");
+    if ([call respondsToSelector:statusSel]) {
+        NSInteger status = ((NSInteger (*)(id, SEL))objc_msgSend)(call, statusSel);
+        // TUCallStatus: 0 unknown, 1 incoming, 2 dialing, 3 ringing, 4 connected, 5 ended/disconnected
+        if (status >= 5) return NO;
+    }
+    SEL activeSel = sel_registerName("isActive");
+    if ([call respondsToSelector:activeSel]) {
+        return ((BOOL (*)(id, SEL))objc_msgSend)(call, activeSel);
+    }
+    return YES;
+}
+
 static BOOL dt_isInCall(void) {
     // Cellular, FaceTime audio/video and Wi-Fi calling via TUCallCenter
     Class tuCls = objc_getClass("TUCallCenter");
@@ -332,15 +385,29 @@ static BOOL dt_isInCall(void) {
         if ([tuCls respondsToSelector:sharedSel]) {
             id cc = ((id (*)(id, SEL))objc_msgSend)(tuCls, sharedSel);
             if (cc) {
-                SEL countSel = sel_registerName("currentCallCount");
-                if ([cc respondsToSelector:countSel] &&
-                    ((NSUInteger (*)(id, SEL))objc_msgSend)(cc, countSel) > 0) {
-                    return YES;
+                // Prefer per-call status so a just-ended call lingering in the list
+                // does not keep DimTarsier hidden after hangup.
+                SEL callsSel = sel_registerName("calls");
+                NSArray *tuCalls = nil;
+                if ([cc respondsToSelector:callsSel]) {
+                    id raw = ((id (*)(id, SEL))objc_msgSend)(cc, callsSel);
+                    if ([raw isKindOfClass:[NSArray class]]) tuCalls = (NSArray *)raw;
                 }
-                SEL avSel = sel_registerName("currentAudioAndVideoCallCount");
-                if ([cc respondsToSelector:avSel] &&
-                    ((NSUInteger (*)(id, SEL))objc_msgSend)(cc, avSel) > 0) {
-                    return YES;
+                if (tuCalls) {
+                    for (id call in tuCalls) {
+                        if (dt_tuCallIsLive(call)) return YES;
+                    }
+                } else {
+                    SEL countSel = sel_registerName("currentCallCount");
+                    if ([cc respondsToSelector:countSel] &&
+                        ((NSUInteger (*)(id, SEL))objc_msgSend)(cc, countSel) > 0) {
+                        return YES;
+                    }
+                    SEL avSel = sel_registerName("currentAudioAndVideoCallCount");
+                    if ([cc respondsToSelector:avSel] &&
+                        ((NSUInteger (*)(id, SEL))objc_msgSend)(cc, avSel) > 0) {
+                        return YES;
+                    }
                 }
             }
         }
@@ -391,57 +458,9 @@ static UIImage *dt_createMeshTileImage(NSInteger pattern) {
     uint8_t pixels[size * size * 4];
     memset(pixels, 0, sizeof(pixels));
 
-    static const uint8_t kBayer4[4][4] = {
-        {  0,  8,  2, 10 },
-        { 12,  4, 14,  6 },
-        {  3, 11,  1,  9 },
-        { 15,  7, 13,  5 }
-    };
-
     for (size_t y = 0; y < size; y++) {
         for (size_t x = 0; x < size; x++) {
-            BOOL blackOff = NO;
-            switch (pattern) {
-                case DTMeshPatternFine25:
-                    blackOff = ((x % 2 == 0) && (y % 2 == 0));
-                    break;
-                case DTMeshPatternCheckerboard50:
-                    blackOff = (((x + y) % 2) == 0);
-                    break;
-                case DTMeshPatternDeep75:
-                    blackOff = !((x % 2 == 1) && (y % 2 == 1));
-                    break;
-                case DTMeshPatternScanlinesH:
-                    blackOff = ((y % 2) == 0);
-                    break;
-                case DTMeshPatternScanlinesV:
-                    blackOff = ((x % 2) == 0);
-                    break;
-                case DTMeshPatternDiagonal33:
-                    blackOff = (((x + y) % 3) == 0);
-                    break;
-                case DTMeshPatternDiagonal67:
-                    blackOff = (((x + y) % 3) != 0);
-                    break;
-                case DTMeshPatternBlockChecker50:
-                    blackOff = ((((x / 2) + (y / 2)) % 2) == 0);
-                    break;
-                case DTMeshPatternStagger12:
-                    blackOff = (((x % 4 == 0) && (y % 4 == 0)) || ((x % 4 == 2) && (y % 4 == 2)));
-                    break;
-                case DTMeshPatternBayer37:
-                    blackOff = (kBayer4[y % 4][x % 4] < 6);
-                    break;
-                case DTMeshPatternCrosshatch44:
-                    blackOff = ((x % 4 == 0) || (y % 4 == 0));
-                    break;
-                case DTMeshPatternUltra88:
-                    blackOff = !(((x % 4 == 0) && (y % 4 == 0)) || ((x % 4 == 2) && (y % 4 == 2)));
-                    break;
-                default:
-                    blackOff = NO;
-                    break;
-            }
+            BOOL blackOff = dt_isMeshPixelOff(pattern, (NSInteger)x, (NSInteger)y);
             if (blackOff) {
                 size_t idx = (y * size + x) * 4;
                 pixels[idx + 0] = 0;
@@ -857,11 +876,17 @@ static void dt_applyVisualSettings(void) {
     if (mask != gAppliedUpdateMask) {
         gAppliedUpdateMask = mask;
         SEL selMask = sel_registerName("setDisableUpdateMask:");
-        if ([gOverlayWindow.layer respondsToSelector:selMask]) {
-            ((void (*)(id, SEL, uint32_t))objc_msgSend)(gOverlayWindow.layer, selMask, mask);
-        }
-        if (gOverlayWindow.rootViewController && [gOverlayWindow.rootViewController.view.layer respondsToSelector:selMask]) {
-            ((void (*)(id, SEL, uint32_t))objc_msgSend)(gOverlayWindow.rootViewController.view.layer, selMask, mask);
+        NSArray *maskLayers = @[
+            gOverlayWindow.layer,
+            gOverlayWindow.rootViewController.view.layer,
+            gTintBackdropView.layer,
+            gDimView.layer,
+            gMeshView.layer,
+        ];
+        for (CALayer *layer in maskLayers) {
+            if (layer && [layer respondsToSelector:selMask]) {
+                ((void (*)(id, SEL, uint32_t))objc_msgSend)(layer, selMask, mask);
+            }
         }
     }
 
@@ -906,6 +931,11 @@ static void dt_publishActiveState(BOOL active) {
     notify_post(kDTNotifyStateChanged);
 }
 
+static void dt_publishMeshState(void) {
+    notify_post(kDTNotifyMeshChanged);
+    notify_post(kDTNotifyPrefsChanged);
+}
+
 static void dt_pixelShiftTimerFired(void *ctx) {
     (void)ctx;
     @autoreleasepool {
@@ -918,6 +948,19 @@ static void dt_pixelShiftTimerFired(void *ctx) {
 static void dt_triggerTimerFired(void *ctx) {
     (void)ctx;
     @autoreleasepool {
+        dt_updateStateAndOverlay();
+    }
+}
+
+static void dt_scheduleTimerFired(void *ctx) {
+    (void)ctx;
+    @autoreleasepool {
+        if (gScheduleTimer) {
+            dispatch_source_cancel(gScheduleTimer);
+            gScheduleTimer = nil;
+            gScheduleTimerStart = -1;
+            gScheduleTimerEnd = -1;
+        }
         dt_updateStateAndOverlay();
     }
 }
@@ -939,19 +982,32 @@ static void dt_shakeTimerFired(void *ctx) {
         CMAccelerometerData *data = mm.accelerometerData;
         if (!data) return;
         CMAcceleration a = data.acceleration;
+        double spikeX = a.x;
+        double spikeY = a.y;
+        double spikeZ = a.z;
+        double dot = spikeX * gShakeLastSignX + spikeY * gShakeLastSignY + spikeZ * gShakeLastSignZ;
         double mag2 = a.x * a.x + a.y * a.y + a.z * a.z;
         if (mag2 > (2.35 * 2.35)) {
             CFTimeInterval now = CACurrentMediaTime();
             if (now - gLastShakeSpikeTime > 0.12) {
-                if (now - gLastShakeSpikeTime <= 0.75) {
+                BOOL reversal = (gShakeSpikeCount > 0 && dot < -2.0);
+                if (now - gLastShakeSpikeTime <= 0.75 && reversal) {
                     gShakeSpikeCount++;
-                } else {
+                } else if (now - gLastShakeSpikeTime > 0.75) {
                     gShakeSpikeCount = 1;
                 }
-                gLastShakeSpikeTime = now;
+                if (gShakeSpikeCount > 0) {
+                    gShakeLastSignX = spikeX;
+                    gShakeLastSignY = spikeY;
+                    gShakeLastSignZ = spikeZ;
+                    gLastShakeSpikeTime = now;
+                }
                 if (gShakeSpikeCount >= 2) {
                     gShakeSpikeCount = 0;
                     gLastShakeSpikeTime = 0.0;
+                    gShakeLastSignX = 0.0;
+                    gShakeLastSignY = 0.0;
+                    gShakeLastSignZ = 0.0;
                     dispatch_async_f(dispatch_get_main_queue(), NULL, dt_mainShakeDisable);
                 }
             }
@@ -971,6 +1027,9 @@ static void dt_shakeStartOnQueue(void *ctx) {
         }
         gShakeSpikeCount = 0;
         gLastShakeSpikeTime = 0.0;
+        gShakeLastSignX = 0.0;
+        gShakeLastSignY = 0.0;
+        gShakeLastSignZ = 0.0;
     }
 }
 
@@ -982,6 +1041,9 @@ static void dt_shakeStopOnQueue(void *ctx) {
         }
         gShakeSpikeCount = 0;
         gLastShakeSpikeTime = 0.0;
+        gShakeLastSignX = 0.0;
+        gShakeLastSignY = 0.0;
+        gShakeLastSignZ = 0.0;
     }
 }
 
@@ -1013,10 +1075,45 @@ static void dt_updateTimers(void) {
         gPixelShiftTimerInterval = 0;
     }
 
+    // Exact one-shot for the next schedule start/end boundary while awake. Re-armed by
+    // dt_updateStateAndOverlay after it fires, so the schedule flips on time instead of lagging.
+    BOOL needScheduleTimer = (!gScreenBlanked && gScheduleEnabled && gScheduleStartMinutes != gScheduleEndMinutes);
+    if (needScheduleTimer) {
+        NSTimeInterval delay = dt_secondsUntilNextScheduleBoundary();
+        if (delay > 0.0) {
+            if (!gScheduleTimer || gScheduleTimerStart != gScheduleStartMinutes || gScheduleTimerEnd != gScheduleEndMinutes) {
+                if (gScheduleTimer) {
+                    dispatch_source_cancel(gScheduleTimer);
+                    gScheduleTimer = nil;
+                }
+                dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+                if (t) {
+                    uint64_t nsec = (uint64_t)(delay * (NSTimeInterval)NSEC_PER_SEC);
+                    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, (int64_t)nsec), DISPATCH_TIME_FOREVER, 2ULL * NSEC_PER_SEC);
+                    dispatch_source_set_event_handler_f(t, dt_scheduleTimerFired);
+                    dispatch_resume(t);
+                    gScheduleTimer = t;
+                    gScheduleTimerStart = gScheduleStartMinutes;
+                    gScheduleTimerEnd = gScheduleEndMinutes;
+                }
+            }
+        } else if (gScheduleTimer) {
+            dispatch_source_cancel(gScheduleTimer);
+            gScheduleTimer = nil;
+            gScheduleTimerStart = -1;
+            gScheduleTimerEnd = -1;
+        }
+    } else if (gScheduleTimer) {
+        dispatch_source_cancel(gScheduleTimer);
+        gScheduleTimer = nil;
+        gScheduleTimerStart = -1;
+        gScheduleTimerEnd = -1;
+    }
+
     // Fallback trigger poll while awake: 3s when Auto Brightness is enabled (ambient auto-brightness
     // may change _backlightLevel without UIScreenBrightnessDidChangeNotification), 60s otherwise
-    // for Schedule, Night Shift and external Reduce White Point changes.
-    BOOL needTriggerTimer = (!gScreenBlanked && (gScheduleEnabled || gAutoNightShift || gAutoBrightnessEnabled || gAutoReduceWhitePoint));
+    // for Night Shift and external Reduce White Point changes.
+    BOOL needTriggerTimer = (!gScreenBlanked && (gAutoNightShift || gAutoBrightnessEnabled || gAutoReduceWhitePoint));
     if (needTriggerTimer) {
         NSInteger sec = gAutoBrightnessEnabled ? 3 : 60;
         if (!gTriggerTimer || gTriggerTimerInterval != sec) {
@@ -1131,6 +1228,7 @@ static void dt_reloadPreferences(void) {
     gShakeToDisable         = dt_readBool(domain, kDTKeyShakeToDisable, YES);
     gDisableDuringCalls     = dt_readBool(domain, kDTKeyDisableDuringCalls, YES);
     gAutoNightShift         = dt_readBool(domain, kDTKeyAutoNightShift, NO);
+    gCCMeshCycleMask        = dt_sanitizeCCMeshCycleMask(dt_readInt(domain, kDTKeyCCMeshCycleMask, dt_defaultCCMeshCycleMask()));
 
     if (!dt_isValidMeshPattern(gMeshPattern)) gMeshPattern = DTMeshPatternCheckerboard50;
 
@@ -1206,6 +1304,20 @@ static void dt_handleToggleRequest(void) {
     dt_handleSetActiveRequest(!gIsActive);
 }
 
+static void dt_handleCycleMeshRequest(void) {
+    NSInteger next = dt_nextCCMeshPattern(gMeshPattern, gCCMeshCycleMask);
+    if (next == gMeshPattern) return;
+    gMeshPattern = next;
+    CFStringRef domain = CFStringCreateWithCString(kCFAllocatorDefault, kDTPrefsDomainC, kCFStringEncodingUTF8);
+    if (domain) {
+        dt_writeInt(domain, kDTKeyMeshPattern, next);
+        CFPreferencesAppSynchronize(domain);
+        CFRelease(domain);
+    }
+    dt_publishMeshState();
+    dt_updateStateAndOverlay();
+}
+
 #pragma mark - Pure C Dispatch & Notification Callbacks
 
 static void dt_mainReloadPrefs(void *ctx) {
@@ -1226,6 +1338,11 @@ static void dt_mainHandleEnable(void *ctx) {
 static void dt_mainHandleDisable(void *ctx) {
     (void)ctx;
     @autoreleasepool { dt_handleSetActiveRequest(NO); }
+}
+
+static void dt_mainHandleCycleMesh(void *ctx) {
+    (void)ctx;
+    @autoreleasepool { dt_handleCycleMeshRequest(); }
 }
 
 static void dt_mainUpdateState(void *ctx) {
@@ -1345,6 +1462,11 @@ static void dt_toggleCallback(CFNotificationCenterRef center, void *observer, CF
     dispatch_async_f(dispatch_get_main_queue(), NULL, dt_mainHandleToggle);
 }
 
+static void dt_cycleMeshCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
+    (void)center; (void)observer; (void)name; (void)object; (void)info;
+    dispatch_async_f(dispatch_get_main_queue(), NULL, dt_mainHandleCycleMesh);
+}
+
 static void dt_rwpChangedCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     (void)center; (void)observer; (void)name; (void)object; (void)info;
     dispatch_async_f(dispatch_get_main_queue(), NULL, dt_mainUpdateState);
@@ -1388,6 +1510,14 @@ static void dt_mainFinishLaunching(void *ctx) {
             NULL,
             dt_orientationChangedCallback,
             (__bridge CFStringRef)UIDeviceOrientationDidChangeNotification,
+            NULL,
+            CFNotificationSuspensionBehaviorCoalesce
+        );
+        CFNotificationCenterAddObserver(
+            local,
+            NULL,
+            dt_orientationChangedCallback,
+            (__bridge CFStringRef)dt_str("UIApplicationDidChangeStatusBarOrientationNotification"),
             NULL,
             CFNotificationSuspensionBehaviorCoalesce
         );
@@ -1508,6 +1638,12 @@ static void dt_scheduleNightShiftRecheck(void) {
     if (disableNote) {
         CFNotificationCenterAddObserver(darwin, NULL, dt_disableCallback, disableNote, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
         CFRelease(disableNote);
+    }
+
+    CFStringRef cycleMeshNote = CFStringCreateWithCString(kCFAllocatorDefault, kDTNotifyCycleMesh, kCFStringEncodingUTF8);
+    if (cycleMeshNote) {
+        CFNotificationCenterAddObserver(darwin, NULL, dt_cycleMeshCallback, cycleMeshNote, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFRelease(cycleMeshNote);
     }
 
     // Lock / unlock changes whether per-app rules apply

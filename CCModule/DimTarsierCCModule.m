@@ -187,22 +187,7 @@ static NSInteger dtcc_readCCMeshCycleMask(void) {
 }
 
 static const char *dtcc_meshShortLabel(NSInteger pattern) {
-    switch (pattern) {
-        case DTMeshPatternNone:           return "No Mesh";
-        case DTMeshPatternStagger12:      return "12.5%";
-        case DTMeshPatternFine25:         return "25%";
-        case DTMeshPatternDiagonal33:     return "33%";
-        case DTMeshPatternBayer37:        return "37.5%";
-        case DTMeshPatternCrosshatch44:   return "44%";
-        case DTMeshPatternCheckerboard50: return "50%";
-        case DTMeshPatternBlockChecker50: return "50% Block";
-        case DTMeshPatternScanlinesH:     return "Rows";
-        case DTMeshPatternScanlinesV:     return "Columns";
-        case DTMeshPatternDiagonal67:     return "67%";
-        case DTMeshPatternDeep75:         return "75%";
-        case DTMeshPatternUltra88:        return "88%";
-        default:                          return "50%";
-    }
+    return dt_meshPatternCompactLabel(pattern);
 }
 
 // Explicit target state: idempotent, so repeated requests never flip the state back

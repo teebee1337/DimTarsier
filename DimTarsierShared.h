@@ -11,6 +11,8 @@ static const char *const kDTNotifyStateChanged = "com.tb.dimtarsier/stateChanged
 // Explicit, idempotent state requests (safe to post repeatedly)
 static const char *const kDTNotifyEnable       = "com.tb.dimtarsier/enable";
 static const char *const kDTNotifyDisable      = "com.tb.dimtarsier/disable";
+static const char *const kDTNotifyCycleMesh    = "com.tb.dimtarsier/cycleMesh";
+static const char *const kDTNotifyMeshChanged  = "com.tb.dimtarsier/meshChanged";
 
 typedef NS_ENUM(NSInteger, DTMeshPattern) {
     DTMeshPatternNone             = 0,
@@ -101,6 +103,72 @@ typedef NS_ENUM(NSInteger, DTTintMode) {
     DTTintModeAmber = 2,
     DTTintModeRed   = 3,
 };
+
+// Single source of truth for which physical pixels a pattern switches off. Used by the
+// tweak tile generator and the Settings swatches so previews always match the real mesh.
+static inline BOOL dt_isMeshPixelOff(NSInteger pattern, NSInteger x, NSInteger y) {
+    static const uint8_t kBayer4[4][4] = {
+        {  0,  8,  2, 10 },
+        { 12,  4, 14,  6 },
+        {  3, 11,  1,  9 },
+        { 15,  7, 13,  5 }
+    };
+    switch (pattern) {
+        case DTMeshPatternFine25:         return ((x % 2 == 0) && (y % 2 == 0));
+        case DTMeshPatternCheckerboard50: return (((x + y) % 2) == 0);
+        case DTMeshPatternDeep75:         return !((x % 2 == 1) && (y % 2 == 1));
+        case DTMeshPatternScanlinesH:     return ((y % 2) == 0);
+        case DTMeshPatternScanlinesV:     return ((x % 2) == 0);
+        case DTMeshPatternDiagonal33:     return (((x + y) % 3) == 0);
+        case DTMeshPatternDiagonal67:     return (((x + y) % 3) != 0);
+        case DTMeshPatternBlockChecker50: return ((((x / 2) + (y / 2)) % 2) == 0);
+        case DTMeshPatternStagger12:      return (((x % 4 == 0) && (y % 4 == 0)) || ((x % 4 == 2) && (y % 4 == 2)));
+        case DTMeshPatternBayer37:        return (kBayer4[y % 4][x % 4] < 6);
+        case DTMeshPatternCrosshatch44:   return ((x % 4 == 0) || (y % 4 == 0));
+        case DTMeshPatternUltra88:        return !(((x % 4 == 0) && (y % 4 == 0)) || ((x % 4 == 2) && (y % 4 == 2)));
+        default:                          return NO;
+    }
+}
+
+// Short display names, shared by Settings and the CC module.
+static inline const char *dt_meshPatternShortName(NSInteger pattern) {
+    switch (pattern) {
+        case DTMeshPatternNone:           return "0% No Mesh";
+        case DTMeshPatternStagger12:      return "12.5% Staggered Dots";
+        case DTMeshPatternFine25:         return "25% Fine Mesh";
+        case DTMeshPatternDiagonal33:     return "33% Diagonal Mesh";
+        case DTMeshPatternBayer37:        return "37.5% Bayer Dither";
+        case DTMeshPatternCrosshatch44:   return "44% Micro Grid";
+        case DTMeshPatternCheckerboard50: return "50% Checkerboard";
+        case DTMeshPatternBlockChecker50: return "50% 2x2 Block Mesh";
+        case DTMeshPatternScanlinesH:     return "50% Horizontal Scanlines";
+        case DTMeshPatternScanlinesV:     return "50% Vertical Scanlines";
+        case DTMeshPatternDiagonal67:     return "67% Deep Diagonal";
+        case DTMeshPatternDeep75:         return "75% Deep Mesh";
+        case DTMeshPatternUltra88:        return "88% Pitch Night";
+        default:                          return "50% Checkerboard";
+    }
+}
+
+// Compact labels for the Control Center mesh button.
+static inline const char *dt_meshPatternCompactLabel(NSInteger pattern) {
+    switch (pattern) {
+        case DTMeshPatternNone:           return "No Mesh";
+        case DTMeshPatternStagger12:      return "12.5%";
+        case DTMeshPatternFine25:         return "25%";
+        case DTMeshPatternDiagonal33:     return "33%";
+        case DTMeshPatternBayer37:        return "37.5%";
+        case DTMeshPatternCrosshatch44:   return "44%";
+        case DTMeshPatternCheckerboard50: return "50%";
+        case DTMeshPatternBlockChecker50: return "50% Block";
+        case DTMeshPatternScanlinesH:     return "Rows";
+        case DTMeshPatternScanlinesV:     return "Columns";
+        case DTMeshPatternDiagonal67:     return "67%";
+        case DTMeshPatternDeep75:         return "75%";
+        case DTMeshPatternUltra88:        return "88%";
+        default:                          return "50%";
+    }
+}
 
 // Preference keys (C strings for -fno-constant-cfstrings safety)
 static const char *const kDTKeyEnabled              = "enabled";

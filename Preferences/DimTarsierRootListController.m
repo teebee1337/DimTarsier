@@ -109,27 +109,7 @@ static UIColor *dt_tintColorForMode(NSInteger mode) {
 }
 
 static BOOL dt_swatchPixelOff(NSInteger pattern, int x, int y) {
-    static const uint8_t kBayer4[4][4] = {
-        {  0,  8,  2, 10 },
-        { 12,  4, 14,  6 },
-        {  3, 11,  1,  9 },
-        { 15,  7, 13,  5 }
-    };
-    switch (pattern) {
-        case DTMeshPatternFine25:         return ((x % 2 == 0) && (y % 2 == 0));
-        case DTMeshPatternCheckerboard50: return (((x + y) % 2) == 0);
-        case DTMeshPatternDeep75:         return !((x % 2 == 1) && (y % 2 == 1));
-        case DTMeshPatternScanlinesH:     return ((y % 2) == 0);
-        case DTMeshPatternScanlinesV:     return ((x % 2) == 0);
-        case DTMeshPatternDiagonal33:     return (((x + y) % 3) == 0);
-        case DTMeshPatternDiagonal67:     return (((x + y) % 3) != 0);
-        case DTMeshPatternBlockChecker50: return ((((x / 2) + (y / 2)) % 2) == 0);
-        case DTMeshPatternStagger12:      return (((x % 4 == 0) && (y % 4 == 0)) || ((x % 4 == 2) && (y % 4 == 2)));
-        case DTMeshPatternBayer37:        return (kBayer4[y % 4][x % 4] < 6);
-        case DTMeshPatternCrosshatch44:   return ((x % 4 == 0) || (y % 4 == 0));
-        case DTMeshPatternUltra88:        return !(((x % 4 == 0) && (y % 4 == 0)) || ((x % 4 == 2) && (y % 4 == 2)));
-        default:                          return NO;
-    }
+    return dt_isMeshPixelOff(pattern, (NSInteger)x, (NSInteger)y);
 }
 
 static UIImage *dt_swatchImageForPattern(NSInteger pattern) {
@@ -181,22 +161,7 @@ static UIImage *dt_swatchImageForPattern(NSInteger pattern) {
 }
 
 static const char *dt_patternShortName(NSInteger pattern) {
-    switch (pattern) {
-        case DTMeshPatternNone:           return "0% No Mesh";
-        case DTMeshPatternStagger12:      return "12.5% Staggered Dots";
-        case DTMeshPatternFine25:         return "25% Fine Mesh";
-        case DTMeshPatternDiagonal33:     return "33% Diagonal Mesh";
-        case DTMeshPatternBayer37:        return "37.5% Bayer Dither";
-        case DTMeshPatternCrosshatch44:   return "44% Micro Grid";
-        case DTMeshPatternCheckerboard50: return "50% Checkerboard";
-        case DTMeshPatternBlockChecker50: return "50% 2x2 Block Mesh";
-        case DTMeshPatternScanlinesH:     return "50% Horizontal Scanlines";
-        case DTMeshPatternScanlinesV:     return "50% Vertical Scanlines";
-        case DTMeshPatternDiagonal67:     return "67% Deep Diagonal";
-        case DTMeshPatternDeep75:         return "75% Deep Mesh";
-        case DTMeshPatternUltra88:        return "88% Pitch Night";
-        default:                          return "50% Checkerboard";
-    }
+    return dt_meshPatternShortName(pattern);
 }
 
 static const char *dt_patternDetail(NSInteger pattern) {
@@ -881,7 +846,7 @@ static NSString *dt_titleForFooter(id self, SEL _cmd, UITableView *tv, NSInteger
             return dt_str("Off hides DimTarsier while an app is open. On forces it on. Toggling from Control Center or shaking overrides the rule until you leave the app. Rules pause on the Lock Screen.");
         case kSecReset: {
             NSString *ver = [dt_prefsBundle().infoDictionary objectForKey:dt_str("CFBundleShortVersionString")];
-            if (![ver isKindOfClass:[NSString class]] || ver.length == 0) ver = dt_str("1.3.5");
+            if (![ver isKindOfClass:[NSString class]] || ver.length == 0) ver = dt_str("1.3.6");
             return [NSString stringWithFormat:dt_str("DimTarsier v%@"), ver];
         }
         default:

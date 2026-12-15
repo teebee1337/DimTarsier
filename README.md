@@ -4,10 +4,6 @@ A configurable rootless OLED pixel-mesh dimmer for jailbroken iOS 15+.
 
 DimTarsier tiles pure `#000000` pixels at 1:1 native physical resolution (`UIScreen.nativeScale`) with nearest-neighbor sampling so alternating OLED pixels switch completely off while keeping colors accurate.
 
-<p align="center">
-  <a href="https://buymeacoffee.com/turkbro" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="41"></a>
-</p>
-
 ## Features
 
 - **13 OLED Pixel Mesh Patterns:** From subtle to pitch-black: 12.5% Staggered Dots, 25% Fine Mesh, 33% Diagonal Mesh, 37.5% Bayer Dither, 44% Micro Grid, 50% Checkerboard, 50% 2x2 Block Mesh (reduces PenTile color fringing), 67% Deep Diagonal, 75% Deep Mesh, 88% Pitch Night, Horizontal Scanlines, Vertical Scanlines or No Mesh (tint/dim only).
@@ -18,6 +14,7 @@ DimTarsier tiles pure `#000000` pixels at 1:1 native physical resolution (`UIScr
 - **Per-App Rules:** Set any app to Off (hide DimTarsier while it is open, handy for Camera or Photos) or On (force it on). A manual toggle or shake overrides the rule until you leave the app, and rules pause on the Lock Screen.
 - **Shake to Disable:** Enabled by default. Shake your iPhone twice to turn DimTarsier off immediately from any app or the Lock Screen if the screen gets too dark to read.
 - **Clean Screenshots & Live Settings:** Optionally excludes the mesh and tint from screenshots and screen recordings without flashing. All settings apply live with no respring needed, and fade/crossfade transitions respect Reduce Motion.
+- **Disable During Calls:** Optionally hides DimTarsier while a cellular, FaceTime or VoIP call is active (toggle or shake during the call overrides it until the call ends).
 
 ## Installation & Setup
 
@@ -41,9 +38,10 @@ DimTarsier listens for these Darwin notifications so Shortcuts helpers (such as 
 | `com.tb.dimtarsier/enable` | Turns DimTarsier on (safe to post repeatedly) |
 | `com.tb.dimtarsier/disable` | Turns DimTarsier off (safe to post repeatedly) |
 | `com.tb.dimtarsier/toggle` | Flips the current state |
+| `com.tb.dimtarsier/cycleMesh` | Advances to the next mesh pattern in the CC cycle selection |
 | `com.tb.dimtarsier/prefsChanged` | Reloads preferences from `com.tb.dimtarsier` |
 
-The current state is published on `com.tb.dimtarsier/stateChanged` (notify state `1` = active, `0` = off). From a shell:
+The current state is published on `com.tb.dimtarsier/stateChanged` (notify state `1` = active, `0` = off), and mesh changes are announced on `com.tb.dimtarsier/meshChanged`. From a shell:
 
 ```bash
 notifyutil -p com.tb.dimtarsier/enable
