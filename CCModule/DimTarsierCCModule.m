@@ -320,6 +320,15 @@ static void dtcc_stateChangedCallback(CFNotificationCenterRef center,
     dispatch_async_f(dispatch_get_main_queue(), NULL, dtcc_refreshOnMain);
 }
 
+static void dtcc_prefsChangedCallback(CFNotificationCenterRef center,
+                                      void *observer,
+                                      CFStringRef name,
+                                      const void *object,
+                                      CFDictionaryRef userInfo) {
+    (void)center; (void)observer; (void)name; (void)object; (void)userInfo;
+    dispatch_async_f(dispatch_get_main_queue(), NULL, dtcc_refreshOnMain);
+}
+
 #pragma mark - DimTarsierCCViewController (CCUIButtonModuleViewController subclass)
 
 static void dtvc_viewDidLoad(UIViewController *self, SEL _cmd) {
@@ -687,6 +696,12 @@ static void dtvc_tintBtnTapped(UIViewController *self, SEL _cmd, UIButton *sende
     CFStringRef domain = CFStringCreateWithCString(kCFAllocatorDefault, kDTPrefsDomainC, kCFStringEncodingUTF8);
     if (domain) {
         dt_writeInt(domain, kDTKeyTintMode, nextTint);
+        if (nextTint != DTTintModeOff) {
+            double intensity = dt_readDouble(domain, kDTKeyTintIntensity, 0.50);
+            if (intensity <= 0.001) {
+                dt_writeDouble(domain, kDTKeyTintIntensity, 0.50);
+            }
+        }
         CFPreferencesAppSynchronize(domain);
         CFRelease(domain);
     }
@@ -842,6 +857,18 @@ static void initDimTarsierCCModule(void) {
                     CFNotificationSuspensionBehaviorCoalesce
                 );
                 CFRelease(noteName);
+            }
+            CFStringRef prefsNote = CFStringCreateWithCString(kCFAllocatorDefault, kDTNotifyPrefsChanged, kCFStringEncodingUTF8);
+            if (prefsNote) {
+                CFNotificationCenterAddObserver(
+                    CFNotificationCenterGetDarwinNotifyCenter(),
+                    NULL,
+                    dtcc_prefsChangedCallback,
+                    prefsNote,
+                    NULL,
+                    CFNotificationSuspensionBehaviorCoalesce
+                );
+                CFRelease(prefsNote);
             }
         }
     }

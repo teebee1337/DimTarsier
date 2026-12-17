@@ -90,7 +90,11 @@ static NSInteger gAppliedPattern = -1;
 static double gAppliedDimAlpha = -1.0;
 static NSInteger gAppliedTintMode = -1;
 static double gAppliedTintStrength = -1.0;
+static CGRect gAppliedScreenBounds = {{0.0, 0.0}, {0.0, 0.0}};
 static NSInteger gShiftStep = 0;
+static NSInteger gAppliedShiftStep = -1;
+static NSInteger gAppliedShiftPattern = -1;
+static BOOL gAppliedShiftEnabled = NO;
 static dispatch_source_t gPixelShiftTimer = nil;
 static NSInteger gPixelShiftTimerInterval = 0;
 static dispatch_source_t gTriggerTimer = nil;
@@ -101,6 +105,7 @@ static NSInteger gScheduleTimerEnd = -1;
 static CMMotionManager *gMotionManager = nil;
 static dispatch_queue_t gShakeQueue = nil;
 static dispatch_source_t gShakeTimer = nil;
+static BOOL gShakeRunning = NO;
 static CFTimeInterval gLastShakeSpikeTime = 0.0;
 static NSInteger gShakeSpikeCount = 0;
 static double gShakeLastSignX = 0.0;
@@ -367,8 +372,8 @@ static BOOL dt_tuCallIsLive(id call) {
     SEL statusSel = sel_registerName("status");
     if ([call respondsToSelector:statusSel]) {
         NSInteger status = ((NSInteger (*)(id, SEL))objc_msgSend)(call, statusSel);
-        // TUCallStatus: 0 unknown, 1 incoming, 2 dialing, 3 ringing, 4 connected, 5 ended/disconnected
-        if (status >= 5) return NO;
+        // TUCallStatus: 1 active, 2 held, 3 dialing/sending, 4 ringing, 5 disconnecting, 6 disconnected
+        return (status >= 1 && status <= 4);
     }
     SEL activeSel = sel_registerName("isActive");
     if ([call respondsToSelector:activeSel]) {
@@ -567,18 +572,22 @@ static UIWindowScene *dt_findMainWindowScene(void) {
     return nil;
 }
 
-static void dt_layoutOverlayFrames(void) {
+static void dt_layoutOverlayFrames(BOOL force) {
     if (!gOverlayWindow) return;
     UIScreen *screen = [UIScreen mainScreen];
+    CGRect screenBounds = screen.bounds;
+    if (!force && CGRectEqualToRect(screenBounds, gAppliedScreenBounds)) return;
+    gAppliedScreenBounds = screenBounds;
+
     CGRect fixedBounds = screen.fixedCoordinateSpace.bounds;
     if (fixedBounds.size.width < 1.0 || fixedBounds.size.height < 1.0) {
-        fixedBounds = screen.bounds;
+        fixedBounds = screenBounds;
     }
     CGFloat maxDim = MAX(fixedBounds.size.width, fixedBounds.size.height);
     // Oversized square covers 100% of the display in portrait, landscape and during rotation transitions
     CGRect coverRect = CGRectMake(-24.0, -24.0, maxDim + 48.0, maxDim + 48.0);
 
-    gOverlayWindow.frame = screen.bounds;
+    gOverlayWindow.frame = screenBounds;
     if (gTintBackdropView) {
         gTintBackdropView.frame = coverRect;
     }
@@ -674,12 +683,24 @@ static void dt_ensureOverlayWindow(void) {
     gAppliedDimAlpha = -1.0;
     gAppliedTintMode = -1;
     gAppliedTintStrength = -1.0;
+    gAppliedScreenBounds = CGRectZero;
+    gAppliedShiftStep = -1;
+    gAppliedShiftPattern = -1;
     gAppliedUpdateMask = UINT32_MAX;
-    dt_layoutOverlayFrames();
+    dt_layoutOverlayFrames(YES);
 }
 
 static void dt_applyPixelShiftTransform(void) {
     if (!gMeshView) return;
+    if (gAppliedShiftPattern == gMeshPattern &&
+        gAppliedShiftEnabled == gPixelShiftEnabled &&
+        gAppliedShiftStep == gShiftStep) {
+        return;
+    }
+    gAppliedShiftPattern = gMeshPattern;
+    gAppliedShiftEnabled = gPixelShiftEnabled;
+    gAppliedShiftStep = gShiftStep;
+
     if (!gPixelShiftEnabled || gMeshPattern == DTMeshPatternNone) {
         gMeshView.transform = CGAffineTransformIdentity;
         return;
@@ -803,7 +824,7 @@ static void dt_applyVisualSettings(void) {
     dt_ensureOverlayWindow();
     if (!gOverlayWindow) return;
 
-    dt_layoutOverlayFrames();
+    dt_layoutOverlayFrames(NO);
 
     double dimAlpha = gExtraDimAmount;
     if (dimAlpha < 0.0) dimAlpha = 0.0;
@@ -876,14 +897,15 @@ static void dt_applyVisualSettings(void) {
     if (mask != gAppliedUpdateMask) {
         gAppliedUpdateMask = mask;
         SEL selMask = sel_registerName("setDisableUpdateMask:");
-        NSArray *maskLayers = @[
+        CALayer *maskLayers[5] = {
             gOverlayWindow.layer,
             gOverlayWindow.rootViewController.view.layer,
-            gTintBackdropView.layer,
+            gTintBackdropView ? gTintBackdropView.layer : nil,
             gDimView.layer,
             gMeshView.layer,
-        ];
-        for (CALayer *layer in maskLayers) {
+        };
+        for (size_t i = 0; i < 5; i++) {
+            CALayer *layer = maskLayers[i];
             if (layer && [layer respondsToSelector:selMask]) {
                 ((void (*)(id, SEL, uint32_t))objc_msgSend)(layer, selMask, mask);
             }
@@ -1148,6 +1170,7 @@ static void dt_updateTimers(void) {
         }
         if (gShakeQueue) {
             if (!gShakeTimer) {
+                gShakeRunning = YES;
                 dispatch_async_f(gShakeQueue, NULL, dt_shakeStartOnQueue);
                 dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gShakeQueue);
                 if (t) {
@@ -1164,7 +1187,8 @@ static void dt_updateTimers(void) {
             dispatch_source_cancel(gShakeTimer);
             gShakeTimer = nil;
         }
-        if (gShakeQueue) {
+        if (gShakeRunning && gShakeQueue) {
+            gShakeRunning = NO;
             dispatch_async_f(gShakeQueue, NULL, dt_shakeStopOnQueue);
         }
     }
@@ -1206,6 +1230,7 @@ static void dt_reloadPreferences(void) {
     CFPreferencesAppSynchronize(domain);
 
     BOOL prevManual = gManualEnabled;
+    NSInteger prevMeshPattern = gMeshPattern;
     BOOL prevTriggerBrightness = gAutoBrightnessEnabled;
     BOOL prevTriggerRWP = gAutoReduceWhitePoint;
     BOOL prevTriggerSchedule = gScheduleEnabled;
@@ -1231,6 +1256,8 @@ static void dt_reloadPreferences(void) {
     gCCMeshCycleMask        = dt_sanitizeCCMeshCycleMask(dt_readInt(domain, kDTKeyCCMeshCycleMask, dt_defaultCCMeshCycleMask()));
 
     if (!dt_isValidMeshPattern(gMeshPattern)) gMeshPattern = DTMeshPatternCheckerboard50;
+    if (gScheduleStartMinutes < 0 || gScheduleStartMinutes >= 24 * 60) gScheduleStartMinutes = 22 * 60;
+    if (gScheduleEndMinutes < 0 || gScheduleEndMinutes >= 24 * 60) gScheduleEndMinutes = 7 * 60;
 
     CFStringRef rulesKey = CFStringCreateWithCString(kCFAllocatorDefault, kDTKeyAppRules, kCFStringEncodingUTF8);
     if (rulesKey) {
@@ -1267,6 +1294,9 @@ static void dt_reloadPreferences(void) {
     }
 
     dt_updateStateAndOverlay();
+    if (gSpringBoardReady && gMeshPattern != prevMeshPattern) {
+        notify_post(kDTNotifyMeshChanged);
+    }
 }
 
 static void dt_handleSetActiveRequest(BOOL targetActive) {
@@ -1296,8 +1326,11 @@ static void dt_handleSetActiveRequest(BOOL targetActive) {
         CFRelease(domain);
     }
 
+    BOOL wasActive = gIsActive;
     dt_updateStateAndOverlay();
-    dt_publishActiveState(gIsActive);
+    if (gIsActive == wasActive) {
+        dt_publishActiveState(gIsActive);
+    }
 }
 
 static void dt_handleToggleRequest(void) {
@@ -1352,7 +1385,20 @@ static void dt_mainUpdateState(void *ctx) {
 
 static void dt_mainLayoutFrames(void *ctx) {
     (void)ctx;
-    @autoreleasepool { dt_layoutOverlayFrames(); }
+    @autoreleasepool { dt_layoutOverlayFrames(YES); }
+}
+
+static void dt_mainSignificantTimeChanged(void *ctx) {
+    (void)ctx;
+    @autoreleasepool {
+        if (gScheduleTimer) {
+            dispatch_source_cancel(gScheduleTimer);
+            gScheduleTimer = nil;
+            gScheduleTimerStart = -1;
+            gScheduleTimerEnd = -1;
+        }
+        dt_updateStateAndOverlay();
+    }
 }
 
 static void dt_readScreenBlankedState(void) {
@@ -1482,6 +1528,11 @@ static void dt_orientationChangedCallback(CFNotificationCenterRef center, void *
     dispatch_async_f(dispatch_get_main_queue(), NULL, dt_mainLayoutFrames);
 }
 
+static void dt_significantTimeChangedCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
+    (void)center; (void)observer; (void)name; (void)object; (void)info;
+    dispatch_async_f(dispatch_get_main_queue(), NULL, dt_mainSignificantTimeChanged);
+}
+
 static void dt_screenBlankedCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     (void)center; (void)observer; (void)name; (void)object; (void)info;
     dispatch_async_f(dispatch_get_main_queue(), NULL, dt_mainScreenBlankedChanged);
@@ -1518,6 +1569,14 @@ static void dt_mainFinishLaunching(void *ctx) {
             NULL,
             dt_orientationChangedCallback,
             (__bridge CFStringRef)dt_str("UIApplicationDidChangeStatusBarOrientationNotification"),
+            NULL,
+            CFNotificationSuspensionBehaviorCoalesce
+        );
+        CFNotificationCenterAddObserver(
+            local,
+            NULL,
+            dt_significantTimeChangedCallback,
+            (__bridge CFStringRef)UIApplicationSignificantTimeChangeNotification,
             NULL,
             CFNotificationSuspensionBehaviorCoalesce
         );

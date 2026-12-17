@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.7 - 2026-12-17 19:11
+
+- Hardened Clean Screenshots layer masking against a nil backdrop view by avoiding Objective-C array literals.
+- Fixed Disable During Calls status check so ringing, dialing and held calls are treated as active calls while ended calls still clear immediately.
+- `com.tb.dimtarsier/meshChanged` now fires on mesh changes from Settings and Control Center as well as `cycleMesh`.
+- Schedule timer now re-arms automatically on significant time, timezone and DST changes, and schedule minutes are bounds-checked on load.
+- Reduced idle work during trigger polling by caching overlay frame/shift state, skipping redundant shake-stop dispatches and avoiding duplicate `stateChanged` broadcasts on manual toggles.
+- Control Center module now observes `prefsChanged` to live-sync expanded controls, and automatically restores a 50% tint strength if enabling a color filter while strength is 0%.
+- Settings polish: live-active checks for mesh preview hint and auto-enable, immediate slider flush on touch-up, live-synced Tint Strength slider and Mesh Pattern picker checkmark, and no brief Active flicker on Reset to Defaults.
+
 ## 1.3.6 - 2026-12-15 08:09
 
 - Schedule now flips on time: a one-shot timer armed for the next start/end boundary replaces the 60 second poll lag (the poll still covers Night Shift and Reduce White Point).

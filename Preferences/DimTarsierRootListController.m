@@ -9,11 +9,13 @@
 
 static Class gPSViewControllerClass = Nil;
 static __weak UIViewController *gActivePrefsController = nil;
+static __weak UIViewController *gActiveMeshPickerController = nil;
 static int gPrefsStateToken = -1;
 
 static char kTableViewKey;
 static char kSubtitleLabelKey;
 static char kStatusDotKey;
+static char kMeshPickTableKey;
 static NSInteger gResetConfirmState = 0; // 0 = idle, 1 = confirm, 2 = restored
 static uint64_t gResetGen = 0;
 
@@ -392,6 +394,7 @@ static void dt_updateHeaderSubtitle(id self) {
 }
 
 static void dt_applyCellEnabledState(UITableViewCell *cell, BOOL enabled);
+static NSString *dt_titleForFooter(id self, SEL _cmd, UITableView *tv, NSInteger section);
 
 static void dt_applyTintSegmentStyle(UISegmentedControl *seg, NSInteger mode) {
     if (!seg) return;
@@ -463,7 +466,31 @@ static void dt_syncVisibleCellsInPlace(UIViewController *vc) {
         }
         UITableViewCell *tintStrCell = [tv cellForRowAtIndexPath:[NSIndexPath indexPathForRow:2 inSection:3]];
         if (tintStrCell) {
+            UILabel *vLbl = [tintStrCell.contentView viewWithTag:901];
+            NSString *pct = [NSString stringWithFormat:dt_str("%d%%"), (int)llround(gModel.tintIntensity * 100.0)];
+            if (vLbl) vLbl.text = pct;
+            for (UIView *sub in tintStrCell.contentView.subviews) {
+                if ([sub isKindOfClass:[UISlider class]]) {
+                    UISlider *sl = (UISlider *)sub;
+                    sl.value = (float)gModel.tintIntensity;
+                    sl.accessibilityValue = pct;
+                    break;
+                }
+            }
             dt_applyCellEnabledState(tintStrCell, gModel.tintMode != DTTintModeOff);
+        }
+    }
+
+    // Sec 1 footer: keep live-active hint synced when toggled
+    UITableViewHeaderFooterView *meshFooter = [tv footerViewForSection:1];
+    if (meshFooter) {
+        NSString *want = dt_titleForFooter(vc, NULL, tv, 1);
+        NSString *have = meshFooter.textLabel.text;
+        if ((want && !have) || (!want && have) || (want && have && ![want isEqualToString:have])) {
+            meshFooter.textLabel.text = want;
+            [meshFooter setNeedsLayout];
+            [tv beginUpdates];
+            [tv endUpdates];
         }
     }
 
@@ -480,10 +507,22 @@ static void dt_prefsRefreshOnMain(void *ctx) {
     (void)ctx;
     @autoreleasepool {
         UIViewController *vc = gActivePrefsController;
-        if (!vc) return;
+        UIViewController *mp = gActiveMeshPickerController;
+        if (!vc && !mp) return;
         dt_loadPrefsModel();
-        dt_updateHeaderSubtitle(vc);
-        dt_syncVisibleCellsInPlace(vc);
+        if (vc) {
+            dt_updateHeaderSubtitle(vc);
+            dt_syncVisibleCellsInPlace(vc);
+        }
+        if (mp) {
+            UITableView *mpTable = objc_getAssociatedObject(mp, &kMeshPickTableKey);
+            for (NSIndexPath *vis in mpTable.indexPathsForVisibleRows) {
+                UITableViewCell *cell = [mpTable cellForRowAtIndexPath:vis];
+                if (!cell) continue;
+                NSInteger p = dt_meshPatternAtSectionRow(vis.section, vis.row);
+                cell.accessoryType = (p == gModel.meshPattern) ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+            }
+        }
     }
 }
 
@@ -611,6 +650,7 @@ static void dt_switchChanged(id self, SEL _cmd, UISwitch *sender) {
             gModel.enabled = on;
             if (gPrefsStateToken >= 0) notify_set_state(gPrefsStateToken, on ? 1 : 0);
             notify_post(on ? kDTNotifyEnable : kDTNotifyDisable);
+            dt_syncVisibleCellsInPlace(self);
             break;
         case kTagSwitchCleanScreenshots:
             gModel.cleanScreenshots = on;
@@ -677,17 +717,11 @@ static void dt_switchChanged(id self, SEL _cmd, UISwitch *sender) {
 }
 
 static void dt_autoEnableFromPrefs(id self) {
-    if (gModel.enabled) return;
+    if (dt_readLiveActive()) return;
     gModel.enabled = YES;
     if (gPrefsStateToken >= 0) notify_set_state(gPrefsStateToken, 1);
     notify_post(kDTNotifyEnable);
-    UITableView *tv = objc_getAssociatedObject(self, &kTableViewKey);
-    if (tv) {
-        UITableViewCell *enCell = [tv cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:0]];
-        if (enCell && [enCell.accessoryView isKindOfClass:[UISwitch class]]) {
-            [(UISwitch *)enCell.accessoryView setOn:YES animated:YES];
-        }
-    }
+    dt_syncVisibleCellsInPlace(self);
 }
 
 static void dt_segmentChanged(id self, SEL _cmd, UISegmentedControl *sender) {
@@ -745,6 +779,12 @@ static void dt_sliderChanged(id self, SEL _cmd, UISlider *sender) {
         sender.accessibilityValue = pct;
     }
     dt_updateHeaderSubtitle(self);
+}
+
+static void dt_sliderTouchEnded(id self, SEL _cmd, UISlider *sender) {
+    (void)self; (void)_cmd; (void)sender;
+    gLastSliderTouchTime = CFAbsoluteTimeGetCurrent();
+    dt_requestPrefsFlush(YES);
 }
 
 static void dt_datePickerChanged(id self, SEL _cmd, UIDatePicker *sender) {
@@ -829,7 +869,7 @@ static NSString *dt_titleForFooter(id self, SEL _cmd, UITableView *tv, NSInteger
             NSString *base = dt_isDisplayZoomed()
                 ? dt_str("Display Zoom is on, so iOS scales the screen and the mesh can no longer line up 1:1 with physical pixels. Expect moire or uneven texture. Switch to Standard in Settings > Display & Brightness > Display Zoom for the cleanest result.")
                 : dt_str("Pure #000000 pixels switch off at 1:1 native OLED resolution while keeping colors accurate.");
-            if (!gModel.enabled) {
+            if (!dt_readLiveActive()) {
                 return [base stringByAppendingString:dt_str(" DimTarsier is currently off; enable it above to preview mesh changes.")];
             }
             return base;
@@ -846,7 +886,7 @@ static NSString *dt_titleForFooter(id self, SEL _cmd, UITableView *tv, NSInteger
             return dt_str("Off hides DimTarsier while an app is open. On forces it on. Toggling from Control Center or shaking overrides the rule until you leave the app. Rules pause on the Lock Screen.");
         case kSecReset: {
             NSString *ver = [dt_prefsBundle().infoDictionary objectForKey:dt_str("CFBundleShortVersionString")];
-            if (![ver isKindOfClass:[NSString class]] || ver.length == 0) ver = dt_str("1.3.6");
+            if (![ver isKindOfClass:[NSString class]] || ver.length == 0) ver = dt_str("1.3.7");
             return [NSString stringWithFormat:dt_str("DimTarsier v%@"), ver];
         }
         default:
@@ -911,6 +951,9 @@ static UITableViewCell *dt_makeSliderCell(id self, UITableView *tv, NSString *ti
         sl.translatesAutoresizingMaskIntoConstraints = NO;
         sl.minimumTrackTintColor = dt_accentColor();
         [sl addTarget:self action:sel_registerName("dtSliderChanged:") forControlEvents:UIControlEventValueChanged];
+        [sl addTarget:self
+               action:sel_registerName("dtSliderTouchEnded:")
+     forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
 
         [cell.contentView addSubview:tLbl];
         [cell.contentView addSubview:vLbl];
@@ -1194,6 +1237,7 @@ static void dt_didSelectRow(UIViewController *self, SEL _cmd, UITableView *tv, N
             gResetGen++;
             uint64_t gen = gResetGen;
             dt_loadDefaultsIntoModel();
+            if (gPrefsStateToken >= 0) notify_set_state(gPrefsStateToken, 0);
             dt_savePrefsModel();
             dt_updateHeaderSubtitle(self);
             [tv reloadData];
@@ -1508,6 +1552,7 @@ static void dt_meshpick_viewDidLoad(UIViewController *self, SEL _cmd) {
 
     self.title = dt_str("Mesh Pattern");
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    gActiveMeshPickerController = self;
     dt_loadPrefsModel();
 
     UITableView *tv = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped];
@@ -1515,6 +1560,7 @@ static void dt_meshpick_viewDidLoad(UIViewController *self, SEL _cmd) {
     tv.dataSource = (id<UITableViewDataSource>)self;
     tv.delegate = (id<UITableViewDelegate>)self;
     [self.view addSubview:tv];
+    objc_setAssociatedObject(self, &kMeshPickTableKey, tv, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 static NSInteger dt_meshpick_numberOfSections(UIViewController *self, SEL _cmd, UITableView *tv) {
@@ -1749,6 +1795,7 @@ static void dt_registerPreferenceController(void) {
     class_addMethod(cls, sel_registerName("dtSwitchChanged:"), (IMP)dt_switchChanged, "v@:@");
     class_addMethod(cls, sel_registerName("dtSegmentChanged:"), (IMP)dt_segmentChanged, "v@:@");
     class_addMethod(cls, sel_registerName("dtSliderChanged:"), (IMP)dt_sliderChanged, "v@:@");
+    class_addMethod(cls, sel_registerName("dtSliderTouchEnded:"), (IMP)dt_sliderTouchEnded, "v@:@");
     class_addMethod(cls, sel_registerName("dtDatePickerChanged:"), (IMP)dt_datePickerChanged, "v@:@");
     class_addMethod(cls, @selector(numberOfSectionsInTableView:), (IMP)dt_numberOfSections, "q@:@");
     class_addMethod(cls, @selector(tableView:numberOfRowsInSection:), (IMP)dt_numberOfRows, "q@:@q");
