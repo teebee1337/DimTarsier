@@ -16,6 +16,7 @@ static char kTableViewKey;
 static char kSubtitleLabelKey;
 static char kStatusDotKey;
 static char kMeshPickTableKey;
+static char kMeshPickDidScrollKey;
 static NSInteger gResetConfirmState = 0; // 0 = idle, 1 = confirm, 2 = restored
 static uint64_t gResetGen = 0;
 
@@ -44,6 +45,7 @@ typedef struct {
 
 static DTPrefsModel gModel;
 static BOOL gPrefsFlushPending = NO;
+static uint64_t gPrefsFlushGen = 0;
 static CFAbsoluteTime gLastSliderTouchTime = 0.0;
 static Class gAppRulesVCClass = Nil;
 static Class gMeshPickerVCClass = Nil;
@@ -99,6 +101,18 @@ static NSInteger dt_meshPatternAtSectionRow(NSInteger section, NSInteger row) {
     NSInteger count = dt_meshCategoryRowCount(section);
     if (row < 0 || row >= count) return DTMeshPatternCheckerboard50;
     return dt_meshPatternAtDensityIndex(kOffsets[section] + row);
+}
+
+static NSIndexPath *dt_indexPathForMeshPattern(NSInteger pattern) {
+    for (NSInteger s = 0; s < dt_meshCategoryCount(); s++) {
+        NSInteger rows = dt_meshCategoryRowCount(s);
+        for (NSInteger r = 0; r < rows; r++) {
+            if (dt_meshPatternAtSectionRow(s, r) == pattern) {
+                return [NSIndexPath indexPathForRow:r inSection:s];
+            }
+        }
+    }
+    return nil;
 }
 
 static UIColor *dt_tintColorForMode(NSInteger mode) {
@@ -185,18 +199,27 @@ static const char *dt_patternDetail(NSInteger pattern) {
     }
 }
 
-static NSString *dt_formatMinutes(NSInteger totalMinutes) {
-    NSInteger h = (totalMinutes / 60) % 24;
-    NSInteger m = totalMinutes % 60;
-    return [NSString stringWithFormat:dt_str("%02ld:%02ld"), (long)h, (long)m];
-}
-
 static NSDate *dt_dateFromMinutes(NSInteger totalMinutes) {
     NSCalendar *cal = [NSCalendar currentCalendar];
     NSDateComponents *comps = [cal components:(NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay) fromDate:[NSDate date]];
     comps.hour = (totalMinutes / 60) % 24;
     comps.minute = totalMinutes % 60;
     return [cal dateFromComponents:comps] ?: [NSDate date];
+}
+
+static NSString *dt_formatMinutes(NSInteger totalMinutes) {
+    static NSDateFormatter *fmt = nil;
+    if (!fmt) {
+        fmt = [[NSDateFormatter alloc] init];
+        fmt.locale = [NSLocale autoupdatingCurrentLocale];
+        fmt.dateStyle = NSDateFormatterNoStyle;
+        fmt.timeStyle = NSDateFormatterShortStyle;
+    }
+    NSString *s = [fmt stringFromDate:dt_dateFromMinutes(totalMinutes)];
+    if (s.length > 0) return s;
+    NSInteger h = (totalMinutes / 60) % 24;
+    NSInteger m = totalMinutes % 60;
+    return [NSString stringWithFormat:dt_str("%02ld:%02ld"), (long)h, (long)m];
 }
 
 static NSInteger dt_minutesFromDate(NSDate *date) {
@@ -264,6 +287,14 @@ static void dt_loadPrefsModel(void) {
     gModel.disableDuringCalls    = dt_readBool(domain, kDTKeyDisableDuringCalls, YES);
     gModel.autoNightShift        = dt_readBool(domain, kDTKeyAutoNightShift, NO);
     if (!dt_isValidMeshPattern(gModel.meshPattern)) gModel.meshPattern = DTMeshPatternCheckerboard50;
+    if (!isfinite(gModel.extraDimAmount) || gModel.extraDimAmount < 0.0) gModel.extraDimAmount = 0.0;
+    if (gModel.extraDimAmount > 0.85) gModel.extraDimAmount = 0.85;
+    if (!isfinite(gModel.tintIntensity) || gModel.tintIntensity < 0.0) gModel.tintIntensity = 0.50;
+    if (gModel.tintIntensity > 1.0) gModel.tintIntensity = 1.0;
+    if (!isfinite(gModel.brightnessThreshold) || gModel.brightnessThreshold < 0.0) gModel.brightnessThreshold = 0.15;
+    if (gModel.brightnessThreshold > 0.50) gModel.brightnessThreshold = 0.50;
+    if (gModel.scheduleStartMinutes < 0 || gModel.scheduleStartMinutes >= 24 * 60) gModel.scheduleStartMinutes = 22 * 60;
+    if (gModel.scheduleEndMinutes < 0 || gModel.scheduleEndMinutes >= 24 * 60) gModel.scheduleEndMinutes = 7 * 60;
     gModel.appRuleCount          = (NSInteger)dt_readAppRules(domain).count;
     gModel.ccMeshCycleMask       = dt_sanitizeCCMeshCycleMask(dt_readInt(domain, kDTKeyCCMeshCycleMask, dt_defaultCCMeshCycleMask()));
 
@@ -271,7 +302,8 @@ static void dt_loadPrefsModel(void) {
 }
 
 static void dt_flushPrefs(void *ctx) {
-    (void)ctx;
+    uint64_t gen = (uint64_t)(uintptr_t)ctx;
+    if (gen != gPrefsFlushGen) return;
     gPrefsFlushPending = NO;
     CFStringRef domain = CFStringCreateWithCString(kCFAllocatorDefault, kDTPrefsDomainC, kCFStringEncodingUTF8);
     if (!domain) return;
@@ -283,13 +315,16 @@ static void dt_flushPrefs(void *ctx) {
 // Immediate for discrete controls; coalesced (~8 Hz) for continuous slider drags
 static void dt_requestPrefsFlush(BOOL immediate) {
     if (immediate) {
-        dt_flushPrefs(NULL);
+        gPrefsFlushGen++;
+        dt_flushPrefs((void *)(uintptr_t)gPrefsFlushGen);
         return;
     }
     if (gPrefsFlushPending) return;
     gPrefsFlushPending = YES;
+    gPrefsFlushGen++;
+    uint64_t gen = gPrefsFlushGen;
     dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
-                     dispatch_get_main_queue(), NULL, dt_flushPrefs);
+                     dispatch_get_main_queue(), (void *)(uintptr_t)gen, dt_flushPrefs);
 }
 
 static void dt_saveBoolKey(const char *key, BOOL value) {
@@ -468,10 +503,13 @@ static void dt_syncVisibleCellsInPlace(UIViewController *vc) {
         UITableViewCell *dimCell = [tv cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:3]];
         if (dimCell) {
             UILabel *vLbl = [dimCell.contentView viewWithTag:901];
-            if (vLbl) vLbl.text = [NSString stringWithFormat:dt_str("%d%%"), (int)llround(gModel.extraDimAmount * 100.0)];
+            NSString *pct = [NSString stringWithFormat:dt_str("%d%%"), (int)llround(gModel.extraDimAmount * 100.0)];
+            if (vLbl) vLbl.text = pct;
             for (UIView *sub in dimCell.contentView.subviews) {
                 if ([sub isKindOfClass:[UISlider class]]) {
-                    ((UISlider *)sub).value = (float)gModel.extraDimAmount;
+                    UISlider *sl = (UISlider *)sub;
+                    sl.value = (float)gModel.extraDimAmount;
+                    sl.accessibilityValue = pct;
                     break;
                 }
             }
@@ -513,8 +551,10 @@ static void dt_syncVisibleCellsInPlace(UIViewController *vc) {
         if ((want && !have) || (!want && have) || (want && have && ![want isEqualToString:have])) {
             meshFooter.textLabel.text = want;
             [meshFooter setNeedsLayout];
-            [tv beginUpdates];
-            [tv endUpdates];
+            if (tv.window) {
+                [tv beginUpdates];
+                [tv endUpdates];
+            }
         }
     }
 
@@ -595,6 +635,8 @@ static UIView *dt_buildHeaderView(UIViewController *self) {
     subtitleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
     subtitleLabel.textColor = [UIColor secondaryLabelColor];
     subtitleLabel.numberOfLines = 2;
+    subtitleLabel.adjustsFontSizeToFitWidth = YES;
+    subtitleLabel.minimumScaleFactor = 0.85;
     objc_setAssociatedObject(self, &kSubtitleLabelKey, subtitleLabel, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     UIView *statusDot = [[UIView alloc] init];
@@ -906,7 +948,7 @@ static NSString *dt_titleForFooter(id self, SEL _cmd, UITableView *tv, NSInteger
             return dt_str("Off hides DimTarsier while an app is open. On forces it on. Toggling from Control Center or shaking overrides the rule until you leave the app. Rules pause on the Lock Screen.");
         case kSecReset: {
             NSString *ver = [dt_prefsBundle().infoDictionary objectForKey:dt_str("CFBundleShortVersionString")];
-            if (![ver isKindOfClass:[NSString class]] || ver.length == 0) ver = dt_str("1.3.8");
+            if (![ver isKindOfClass:[NSString class]] || ver.length == 0) ver = dt_str("1.3.9");
             return [NSString stringWithFormat:dt_str("DimTarsier v%@"), ver];
         }
         default:
@@ -1385,7 +1427,7 @@ static void dt_saveAppRules(NSDictionary *rules) {
 static void dt_apps_applyFilter(UIViewController *self, NSString *query) {
     NSArray *all = objc_getAssociatedObject(self, &kAppsAllKey);
     NSArray *filtered = all;
-    if (query.length > 0) {
+    if (query.length > 0 && all) {
         NSMutableArray *m = [NSMutableArray array];
         for (NSArray *entry in all) {
             NSString *name = entry[0];
@@ -1398,6 +1440,16 @@ static void dt_apps_applyFilter(UIViewController *self, NSString *query) {
     }
     objc_setAssociatedObject(self, &kAppsFilteredKey, filtered, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     UITableView *tv = objc_getAssociatedObject(self, &kAppsTableKey);
+    if (all && filtered.count == 0) {
+        UILabel *empty = [[UILabel alloc] init];
+        empty.text = (query.length > 0) ? dt_str("No Matching Apps") : dt_str("No Apps Found");
+        empty.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+        empty.textColor = [UIColor secondaryLabelColor];
+        empty.textAlignment = NSTextAlignmentCenter;
+        tv.backgroundView = empty;
+    } else if (all) {
+        tv.backgroundView = nil;
+    }
     [tv reloadData];
 }
 
@@ -1454,13 +1506,16 @@ static void dt_apps_viewDidLoad(UIViewController *self, SEL _cmd) {
     NSMutableDictionary *rules = stored ? [stored mutableCopy] : [NSMutableDictionary dictionary];
     objc_setAssociatedObject(self, &kAppsRulesKey, rules, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(self, &kAppsIconCacheKey, [NSMutableDictionary dictionary], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(self, &kAppsAllKey, dt_loadInstalledApps(rules), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     UITableView *tv = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped];
     tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     tv.dataSource = (id<UITableViewDataSource>)self;
     tv.delegate = (id<UITableViewDelegate>)self;
     tv.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+
+    UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    [spinner startAnimating];
+    tv.backgroundView = spinner;
 
     UISearchBar *search = [[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 56)];
     search.searchBarStyle = UISearchBarStyleMinimal;
@@ -1473,7 +1528,25 @@ static void dt_apps_viewDidLoad(UIViewController *self, SEL _cmd) {
     [self.view addSubview:tv];
     objc_setAssociatedObject(self, &kAppsTableKey, tv, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     dt_apps_updateClearButton(self);
-    dt_apps_applyFilter(self, nil);
+
+    NSDictionary *rulesSnapshot = [rules copy];
+    __weak UIViewController *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray *loaded = dt_loadInstalledApps(rulesSnapshot);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIViewController *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            NSArray *finalApps = loaded;
+            NSDictionary *currentRules = objc_getAssociatedObject(strongSelf, &kAppsRulesKey);
+            if (currentRules && ![currentRules isEqualToDictionary:rulesSnapshot]) {
+                finalApps = [loaded sortedArrayUsingFunction:dt_appEntryCompare context:(__bridge void *)currentRules];
+            }
+            objc_setAssociatedObject(strongSelf, &kAppsAllKey, finalApps, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            UITableView *t = objc_getAssociatedObject(strongSelf, &kAppsTableKey);
+            UISearchBar *sb = [t.tableHeaderView isKindOfClass:[UISearchBar class]] ? (UISearchBar *)t.tableHeaderView : nil;
+            dt_apps_applyFilter(strongSelf, sb.text);
+        });
+    });
 }
 
 static NSInteger dt_apps_numberOfRows(UIViewController *self, SEL _cmd, UITableView *tv, NSInteger section) {
@@ -1522,6 +1595,7 @@ static UITableViewCell *dt_apps_cellForRow(UIViewController *self, SEL _cmd, UIT
 
     UISegmentedControl *seg = (UISegmentedControl *)cell.accessoryView;
     seg.selectedSegmentIndex = rule;
+    seg.accessibilityLabel = name;
     objc_setAssociatedObject(seg, &kSegBundleIDKey, bid, OBJC_ASSOCIATION_COPY_NONATOMIC);
     return cell;
 }
@@ -1586,6 +1660,19 @@ static void dt_meshpick_viewDidLoad(UIViewController *self, SEL _cmd) {
     objc_setAssociatedObject(self, &kMeshPickTableKey, tv, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
+static void dt_meshpick_viewWillAppear(UIViewController *self, SEL _cmd, BOOL animated) {
+    struct objc_super sup = { self, gPSViewControllerClass };
+    ((void (*)(struct objc_super *, SEL, BOOL))objc_msgSendSuper)(&sup, _cmd, animated);
+    if ([objc_getAssociatedObject(self, &kMeshPickDidScrollKey) boolValue]) return;
+    objc_setAssociatedObject(self, &kMeshPickDidScrollKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UITableView *tv = objc_getAssociatedObject(self, &kMeshPickTableKey);
+    NSIndexPath *ip = dt_indexPathForMeshPattern(gModel.meshPattern);
+    if (tv && ip) {
+        [tv layoutIfNeeded];
+        [tv scrollToRowAtIndexPath:ip atScrollPosition:UITableViewScrollPositionMiddle animated:NO];
+    }
+}
+
 static NSInteger dt_meshpick_numberOfSections(UIViewController *self, SEL _cmd, UITableView *tv) {
     (void)self; (void)_cmd; (void)tv;
     return dt_meshCategoryCount();
@@ -1645,6 +1732,7 @@ static void dt_registerMeshPickerController(void) {
     Class cls = objc_allocateClassPair(gPSViewControllerClass, "DimTarsierMeshPickerController", 0);
     if (!cls) return;
     class_addMethod(cls, @selector(viewDidLoad), (IMP)dt_meshpick_viewDidLoad, "v@:");
+    class_addMethod(cls, @selector(viewWillAppear:), (IMP)dt_meshpick_viewWillAppear, "v@:B");
     class_addMethod(cls, @selector(numberOfSectionsInTableView:), (IMP)dt_meshpick_numberOfSections, "q@:@");
     class_addMethod(cls, @selector(tableView:numberOfRowsInSection:), (IMP)dt_meshpick_numberOfRows, "q@:@q");
     class_addMethod(cls, @selector(tableView:titleForHeaderInSection:), (IMP)dt_meshpick_titleForHeader, "@@:@q");

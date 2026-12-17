@@ -298,7 +298,7 @@ static NSTimeInterval dt_secondsUntilNextScheduleBoundary(void) {
 
     NSDate *now = [NSDate date];
     NSCalendar *cal = [NSCalendar currentCalendar];
-    NSDateComponents *comps = [cal components:(NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay | NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond) fromDate:now];
+    NSDateComponents *comps = [cal components:(NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond) fromDate:now];
     NSInteger nowSec = comps.hour * 3600 + comps.minute * 60 + comps.second;
     NSInteger startSec = start * 60;
     NSInteger endSec = end * 60;
@@ -371,7 +371,7 @@ static BOOL dt_tuCallIsLive(id call) {
     }
     SEL statusSel = sel_registerName("status");
     if ([call respondsToSelector:statusSel]) {
-        NSInteger status = ((NSInteger (*)(id, SEL))objc_msgSend)(call, statusSel);
+        int status = ((int (*)(id, SEL))objc_msgSend)(call, statusSel);
         // TUCallStatus: 1 active, 2 held, 3 dialing/sending, 4 ringing, 5 disconnecting, 6 disconnected
         return (status >= 1 && status <= 4);
     }
@@ -621,6 +621,7 @@ static void dt_ensureOverlayWindow(void) {
     win.opaque = NO;
     win.clipsToBounds = NO;
     win.userInteractionEnabled = NO;
+    win.accessibilityElementsHidden = YES;
     win.hidden = YES;
 
     if ([win respondsToSelector:@selector(_setSecure:)]) {
@@ -834,10 +835,11 @@ static void dt_applyVisualSettings(void) {
     dt_layoutOverlayFrames(NO);
 
     double dimAlpha = gExtraDimAmount;
-    if (dimAlpha < 0.0) dimAlpha = 0.0;
+    if (!isfinite(dimAlpha) || dimAlpha < 0.0) dimAlpha = 0.0;
     if (dimAlpha > 0.85) dimAlpha = 0.85;
     if (fabs(dimAlpha - gAppliedDimAlpha) > 0.0005) {
         gAppliedDimAlpha = dimAlpha;
+        gDimView.hidden = (dimAlpha <= 0.0005);
         gDimView.alpha = (CGFloat)dimAlpha;
     }
 
@@ -1025,13 +1027,16 @@ static void dt_shakeTimerFired(void *ctx) {
         if (mag2 > (2.35 * 2.35)) {
             CFTimeInterval now = CACurrentMediaTime();
             if (now - gLastShakeSpikeTime > 0.12) {
+                BOOL accepted = NO;
                 BOOL reversal = (gShakeSpikeCount > 0 && dot < -2.0);
                 if (now - gLastShakeSpikeTime <= 0.75 && reversal) {
                     gShakeSpikeCount++;
-                } else if (now - gLastShakeSpikeTime > 0.75) {
+                    accepted = YES;
+                } else if (gShakeSpikeCount == 0 || now - gLastShakeSpikeTime > 0.75) {
                     gShakeSpikeCount = 1;
+                    accepted = YES;
                 }
-                if (gShakeSpikeCount > 0) {
+                if (accepted) {
                     gShakeLastSignX = spikeX;
                     gShakeLastSignY = spikeY;
                     gShakeLastSignZ = spikeZ;
@@ -1270,6 +1275,12 @@ static void dt_reloadPreferences(void) {
     gCCMeshCycleMask        = dt_sanitizeCCMeshCycleMask(dt_readInt(domain, kDTKeyCCMeshCycleMask, dt_defaultCCMeshCycleMask()));
 
     if (!dt_isValidMeshPattern(gMeshPattern)) gMeshPattern = DTMeshPatternCheckerboard50;
+    if (!isfinite(gExtraDimAmount) || gExtraDimAmount < 0.0) gExtraDimAmount = 0.0;
+    if (gExtraDimAmount > 0.85) gExtraDimAmount = 0.85;
+    if (!isfinite(gTintIntensity) || gTintIntensity < 0.0) gTintIntensity = 0.50;
+    if (gTintIntensity > 1.0) gTintIntensity = 1.0;
+    if (!isfinite(gBrightnessThreshold) || gBrightnessThreshold < 0.0) gBrightnessThreshold = 0.15;
+    if (gBrightnessThreshold > 0.50) gBrightnessThreshold = 0.50;
     if (gScheduleStartMinutes < 0 || gScheduleStartMinutes >= 24 * 60) gScheduleStartMinutes = 22 * 60;
     if (gScheduleEndMinutes < 0 || gScheduleEndMinutes >= 24 * 60) gScheduleEndMinutes = 7 * 60;
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.9 - 2026-12-17 19:52
+
+- Performance & hardening: fixed 32-bit `int` ABI cast for `-[TUCall status]` on arm64/arm64e, tightened shake reversal window so same-direction jolts cannot extend the timeout, load installed apps asynchronously in App Rules (with race-safe re-sorting if Clear All is tapped mid-load), skip expanded CC layout passes while collapsed, guard section-footer resize against off-screen table updates, clamp float and schedule preferences with `isfinite()` in both tweak and Settings, hide the dim layer at 0%, and trim unused calendar units in schedule calculation.
+- Flush hygiene: deduplicated delayed slider flushes in Settings and flushed pending CC slider changes immediately on collapse.
+- Accessibility & Settings polish: locale-aware 12h/24h schedule time formatting, hid the overlay window from VoiceOver, removed duplicate VoiceOver stops on CC caption labels, synced Extra Dimming `accessibilityValue` and App Rules segment labels, auto-scrolled the Mesh Pattern picker to the active pattern, added a "No Matching Apps" empty search state, and enabled font-size fitting on the Settings header subtitle.
+
 ## 1.3.8 - 2026-12-17 19:33
 
 - Prevented off-screen backlight readings from latching Auto Brightness when preferences or automation notifications arrive while the display is asleep.

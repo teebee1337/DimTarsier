@@ -22,7 +22,9 @@ static int gStateToken = -1;
 static BOOL gCachedActive = NO;
 static BOOL gStateInitialized = NO;
 static BOOL gCCSliderFlushPending = NO;
+static uint64_t gCCSliderFlushGen = 0;
 static double gCCPendingDim = 0.0;
+static void dtcc_flushSliderDim(void *ctx);
 
 static char kSliderContainerKey;
 static char kSliderKey;
@@ -398,6 +400,7 @@ static void dtvc_viewDidLoad(UIViewController *self, SEL _cmd) {
     dimLbl.layer.shadowRadius = 2.0f;
     dimLbl.hidden = YES;
     dimLbl.alpha = 0.0;
+    dimLbl.isAccessibilityElement = NO;
     [self.view addSubview:dimLbl];
     objc_setAssociatedObject(self, &kDimReadoutLblKey, dimLbl, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
@@ -459,6 +462,7 @@ static void dtvc_viewDidLoad(UIViewController *self, SEL _cmd) {
 
     UIButton *tintBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     tintBtn.accessibilityLabel = dt_str("Color Filter");
+    tintBtn.accessibilityHint = dt_str("Cycles color filter");
     tintBtn.translatesAutoresizingMaskIntoConstraints = NO;
     tintBtn.layer.cornerRadius = 26.0;
     tintBtn.layer.borderWidth = 1.0;
@@ -478,12 +482,14 @@ static void dtvc_viewDidLoad(UIViewController *self, SEL _cmd) {
     tintLbl.layer.shadowOpacity = 0.55f;
     tintLbl.layer.shadowOffset = CGSizeMake(0, 1);
     tintLbl.layer.shadowRadius = 2.0f;
+    tintLbl.isAccessibilityElement = NO;
 
     [tintCol addSubview:tintBtn];
     [tintCol addSubview:tintLbl];
 
     UIButton *meshBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     meshBtn.accessibilityLabel = dt_str("Pixel Mesh");
+    meshBtn.accessibilityHint = dt_str("Cycles OLED pixel mesh pattern");
     meshBtn.translatesAutoresizingMaskIntoConstraints = NO;
     meshBtn.layer.cornerRadius = 26.0;
     meshBtn.layer.borderWidth = 1.0;
@@ -505,6 +511,7 @@ static void dtvc_viewDidLoad(UIViewController *self, SEL _cmd) {
     meshLbl.layer.shadowOpacity = 0.55f;
     meshLbl.layer.shadowOffset = CGSizeMake(0, 1);
     meshLbl.layer.shadowRadius = 2.0f;
+    meshLbl.isAccessibilityElement = NO;
     tintLbl.adjustsFontSizeToFitWidth = YES;
     tintLbl.minimumScaleFactor = 0.8;
 
@@ -546,6 +553,9 @@ static void dtvc_viewDidLoad(UIViewController *self, SEL _cmd) {
 static void dtvc_viewWillLayoutSubviews(UIViewController *self, SEL _cmd) {
     struct objc_super sup = { self, gCCButtonVCClass };
     ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
+
+    NSNumber *exp = objc_getAssociatedObject(self, &kIsExpandedKey);
+    if (![exp boolValue]) return;
 
     CGRect b = self.view.bounds;
     UILabel *dimLbl = objc_getAssociatedObject(self, &kDimReadoutLblKey);
@@ -597,7 +607,14 @@ static void dtvc_willTransitionToExpanded(UIViewController *self, SEL _cmd, BOOL
     ((void (*)(struct objc_super *, SEL, BOOL))objc_msgSendSuper)(&sup, _cmd, expanded);
 
     objc_setAssociatedObject(self, &kIsExpandedKey, @(expanded), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!expanded && gCCSliderFlushPending) {
+        gCCSliderFlushGen++;
+        dtcc_flushSliderDim((void *)(uintptr_t)gCCSliderFlushGen);
+    }
     dtcc_syncVCState(self);
+    if (expanded) {
+        [self.view setNeedsLayout];
+    }
 
     UILabel *dimLbl = objc_getAssociatedObject(self, &kDimReadoutLblKey);
     UIView *sliderContainer = objc_getAssociatedObject(self, &kSliderContainerKey);
@@ -658,8 +675,9 @@ static void dtvc_buttonTapped(UIViewController *self, SEL _cmd, id sender, id ev
 }
 
 static void dtcc_flushSliderDim(void *ctx) {
-    (void)ctx;
+    uint64_t gen = (uint64_t)(uintptr_t)ctx;
     @autoreleasepool {
+        if (gen != gCCSliderFlushGen) return;
         gCCSliderFlushPending = NO;
         double dimAmount = gCCPendingDim;
         BOOL autoEnable = (dimAmount > 0.01 && !dtcc_readActiveState());
@@ -693,8 +711,10 @@ static void dtvc_sliderValueChanged(UIViewController *self, SEL _cmd, UIControl 
     slider.accessibilityValue = dimText;
     if (!gCCSliderFlushPending) {
         gCCSliderFlushPending = YES;
+        gCCSliderFlushGen++;
+        uint64_t gen = gCCSliderFlushGen;
         dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)),
-                         dispatch_get_main_queue(), NULL, dtcc_flushSliderDim);
+                         dispatch_get_main_queue(), (void *)(uintptr_t)gen, dtcc_flushSliderDim);
     }
 }
 
