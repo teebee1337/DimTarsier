@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.8 - 2026-12-17 19:33
+
+- Prevented off-screen backlight readings from latching Auto Brightness when preferences or automation notifications arrive while the display is asleep.
+- Fixed edge cases where the overlay window could stay unhidden at 0 opacity or skip its initial fade-in animation, and hid the mesh view when `0% No Mesh` is selected.
+- Improved Disable During Calls to check `currentAudioAndVideoCalls` first so FaceTime Video calls are reliably detected, and cleared frontmost app-rule overrides immediately when that app's rule is edited.
+- Control Center module now avoids slider snap-back during the 60ms debounce window, skips unnecessary `prefsChanged` work while collapsed, and avoids redundant writes when only one cycle pattern is selected.
+- Settings polish: re-sort App Rules immediately after Clear All, disable Select All in CC Cycle Patterns when all patterns are selected, clarify identical schedule start/end times, and list all active Standby triggers in the header subtitle.
+
 ## 1.3.7 - 2026-12-17 19:11
 
 - Hardened Clean Screenshots layer masking against a nil backdrop view by avoiding Objective-C array literals.

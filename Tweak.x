@@ -391,10 +391,16 @@ static BOOL dt_isInCall(void) {
             id cc = ((id (*)(id, SEL))objc_msgSend)(tuCls, sharedSel);
             if (cc) {
                 // Prefer per-call status so a just-ended call lingering in the list
-                // does not keep DimTarsier hidden after hangup.
+                // does not keep DimTarsier hidden after hangup. Check audio+video calls
+                // first so FaceTime Video is covered alongside cellular/audio calls.
+                SEL avCallsSel = sel_registerName("currentAudioAndVideoCalls");
                 SEL callsSel = sel_registerName("calls");
                 NSArray *tuCalls = nil;
-                if ([cc respondsToSelector:callsSel]) {
+                if ([cc respondsToSelector:avCallsSel]) {
+                    id raw = ((id (*)(id, SEL))objc_msgSend)(cc, avCallsSel);
+                    if ([raw isKindOfClass:[NSArray class]]) tuCalls = (NSArray *)raw;
+                }
+                if (!tuCalls && [cc respondsToSelector:callsSel]) {
                     id raw = ((id (*)(id, SEL))objc_msgSend)(cc, callsSel);
                     if ([raw isKindOfClass:[NSArray class]]) tuCalls = (NSArray *)raw;
                 }
@@ -814,8 +820,9 @@ static void dt_applyVisualSettings(void) {
                                      (void *)(uintptr_t)gFadeGen,
                                      dt_fadeHideFired);
                 }
-            } else if (!root) {
-                gOverlayWindow.hidden = YES;
+            } else if (!root || ![root animationForKey:dt_str("dtFade")]) {
+                gFadeGen++;
+                dt_fadeHideFired((void *)(uintptr_t)gFadeGen);
             }
         }
         return;
@@ -885,7 +892,7 @@ static void dt_applyVisualSettings(void) {
             [gMeshView.layer addAnimation:fade forKey:dt_str("dtMeshFade")];
         }
         UIImage *tile = (gMeshPattern == DTMeshPatternNone) ? nil : dt_createMeshTileImage(gMeshPattern);
-        gMeshView.hidden = NO;
+        gMeshView.hidden = (tile == nil);
         gMeshView.backgroundColor = tile ? [UIColor colorWithPatternImage:tile] : [UIColor clearColor];
     }
 
@@ -926,8 +933,14 @@ static void dt_applyVisualSettings(void) {
             gOverlayWindow.hidden = NO;
             [CATransaction commit];
         } else {
-            if (root) root.opacity = 0.0f;
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            if (root) {
+                [root removeAnimationForKey:dt_str("dtFade")];
+                root.opacity = 0.0f;
+            }
             gOverlayWindow.hidden = NO;
+            [CATransaction commit];
             if (root) dt_animateOverlayOpacity(1.0f);
         }
         dt_ensureBoundContextSecure(gOverlayWindow);
@@ -1231,6 +1244,7 @@ static void dt_reloadPreferences(void) {
 
     BOOL prevManual = gManualEnabled;
     NSInteger prevMeshPattern = gMeshPattern;
+    NSInteger prevAppRule = dt_currentAppRule();
     BOOL prevTriggerBrightness = gAutoBrightnessEnabled;
     BOOL prevTriggerRWP = gAutoReduceWhitePoint;
     BOOL prevTriggerSchedule = gScheduleEnabled;
@@ -1273,6 +1287,10 @@ static void dt_reloadPreferences(void) {
 
     CFRelease(domain);
 
+    if (dt_currentAppRule() != prevAppRule) {
+        gAppRuleOverridden = NO;
+    }
+
     // Switching a trigger on is an explicit request for it to take effect now,
     // so it clears any earlier "turned off while a trigger was active" suppression
     if ((gAutoBrightnessEnabled && !prevTriggerBrightness) ||
@@ -1286,9 +1304,10 @@ static void dt_reloadPreferences(void) {
     }
 
     if (gManualEnabled != prevManual) {
+        BOOL autoNow = gScreenBlanked ? gLastAutoTriggered : dt_evaluateAutoTriggers();
         if (gManualEnabled) {
             gAutoSuppressedByUser = NO;
-        } else if (dt_evaluateAutoTriggers()) {
+        } else if (autoNow) {
             gAutoSuppressedByUser = YES;
         }
     }
@@ -1300,7 +1319,7 @@ static void dt_reloadPreferences(void) {
 }
 
 static void dt_handleSetActiveRequest(BOOL targetActive) {
-    BOOL autoNow = dt_evaluateAutoTriggers();
+    BOOL autoNow = gScreenBlanked ? gLastAutoTriggered : dt_evaluateAutoTriggers();
     gManualEnabled = targetActive;
     if (targetActive) {
         gAutoSuppressedByUser = NO;

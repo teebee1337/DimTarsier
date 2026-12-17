@@ -249,7 +249,8 @@ static void dtcc_syncVCState(UIViewController *vc) {
     if (!dt_isValidMeshPattern(mesh)) mesh = DTMeshPatternCheckerboard50;
 
     UIControl *slider = objc_getAssociatedObject(vc, &kSliderKey);
-    if (slider && !slider.tracking) {
+    BOOL sliderBusy = (slider && slider.tracking) || gCCSliderFlushPending;
+    if (slider && !sliderBusy) {
         float norm = (float)(dim / 0.85);
         if (norm < 0.0f) norm = 0.0f;
         if (norm > 1.0f) norm = 1.0f;
@@ -261,10 +262,10 @@ static void dtcc_syncVCState(UIViewController *vc) {
 
     UILabel *dimLbl = objc_getAssociatedObject(vc, &kDimReadoutLblKey);
     NSString *dimText = dtcc_dimReadoutText(dim);
-    if (dimLbl && (!slider || !slider.tracking)) {
+    if (dimLbl && !sliderBusy) {
         dimLbl.text = dimText;
     }
-    if (slider && !slider.tracking) {
+    if (slider && !sliderBusy) {
         slider.accessibilityValue = dimText;
     }
 
@@ -320,13 +321,24 @@ static void dtcc_stateChangedCallback(CFNotificationCenterRef center,
     dispatch_async_f(dispatch_get_main_queue(), NULL, dtcc_refreshOnMain);
 }
 
+static void dtcc_refreshExpandedOnMain(void *ctx) {
+    (void)ctx;
+    @autoreleasepool {
+        UIViewController *vc = gActiveCCViewController;
+        if (!vc) return;
+        NSNumber *exp = objc_getAssociatedObject(vc, &kIsExpandedKey);
+        if (![exp boolValue]) return;
+        dtcc_syncVCState(vc);
+    }
+}
+
 static void dtcc_prefsChangedCallback(CFNotificationCenterRef center,
                                       void *observer,
                                       CFStringRef name,
                                       const void *object,
                                       CFDictionaryRef userInfo) {
     (void)center; (void)observer; (void)name; (void)object; (void)userInfo;
-    dispatch_async_f(dispatch_get_main_queue(), NULL, dtcc_refreshOnMain);
+    dispatch_async_f(dispatch_get_main_queue(), NULL, dtcc_refreshExpandedOnMain);
 }
 
 #pragma mark - DimTarsierCCViewController (CCUIButtonModuleViewController subclass)
@@ -719,14 +731,17 @@ static void dtvc_meshBtnTapped(UIViewController *self, SEL _cmd, UIButton *sende
     NSInteger mask = dtcc_readCCMeshCycleMask();
     NSInteger next = dt_nextCCMeshPattern(cur, mask);
     BOOL autoEnable = (next != DTMeshPatternNone && !dtcc_readActiveState());
+    if (next == cur && !autoEnable) return;
 
-    CFStringRef domain = CFStringCreateWithCString(kCFAllocatorDefault, kDTPrefsDomainC, kCFStringEncodingUTF8);
-    if (domain) {
-        dt_writeInt(domain, kDTKeyMeshPattern, next);
-        CFPreferencesAppSynchronize(domain);
-        CFRelease(domain);
+    if (next != cur) {
+        CFStringRef domain = CFStringCreateWithCString(kCFAllocatorDefault, kDTPrefsDomainC, kCFStringEncodingUTF8);
+        if (domain) {
+            dt_writeInt(domain, kDTKeyMeshPattern, next);
+            CFPreferencesAppSynchronize(domain);
+            CFRelease(domain);
+        }
+        notify_post(kDTNotifyPrefsChanged);
     }
-    notify_post(kDTNotifyPrefsChanged);
     if (autoEnable) {
         dtcc_requestActive(YES);
     }

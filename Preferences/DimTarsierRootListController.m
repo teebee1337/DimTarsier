@@ -361,6 +361,16 @@ static BOOL dt_readLiveActive(void) {
     return gModel.enabled;
 }
 
+static NSString *dt_scheduleDetailText(void) {
+    if (!gModel.scheduleEnabled) return dt_str("");
+    if (gModel.scheduleStartMinutes == gModel.scheduleEndMinutes) {
+        return dt_str("Same start & end (inactive)");
+    }
+    return [NSString stringWithFormat:dt_str("%@ to %@"),
+            dt_formatMinutes(gModel.scheduleStartMinutes),
+            dt_formatMinutes(gModel.scheduleEndMinutes)];
+}
+
 static void dt_updateHeaderSubtitle(id self) {
     UILabel *subtitle = objc_getAssociatedObject(self, &kSubtitleLabelKey);
     if (!subtitle) return;
@@ -378,18 +388,32 @@ static void dt_updateHeaderSubtitle(id self) {
         } else {
             subtitle.text = [NSString stringWithFormat:dt_str("Active - %@"), pat];
         }
-    } else if (gModel.scheduleEnabled) {
-        subtitle.text = [NSString stringWithFormat:dt_str("Standby - Schedule %@ to %@"),
-                         dt_formatMinutes(gModel.scheduleStartMinutes),
-                         dt_formatMinutes(gModel.scheduleEndMinutes)];
-    } else if (gModel.autoReduceWhitePoint) {
-        subtitle.text = dt_str("Standby - Triggers with Reduce White Point");
-    } else if (gModel.autoNightShift) {
-        subtitle.text = dt_str("Standby - Follows Night Shift");
-    } else if (gModel.autoBrightnessEnabled) {
-        subtitle.text = [NSString stringWithFormat:dt_str("Standby - Auto below %d%% brightness"), (int)llround(gModel.brightnessThreshold * 100.0)];
     } else {
-        subtitle.text = [NSString stringWithFormat:dt_str("Off - %@ ready"), pat];
+        NSMutableArray<NSString *> *triggers = [NSMutableArray array];
+        BOOL schedActive = (gModel.scheduleEnabled && gModel.scheduleStartMinutes != gModel.scheduleEndMinutes);
+        if (schedActive) {
+            [triggers addObject:[NSString stringWithFormat:dt_str("Schedule %@-%@"),
+                                 dt_formatMinutes(gModel.scheduleStartMinutes),
+                                 dt_formatMinutes(gModel.scheduleEndMinutes)]];
+        }
+        if (gModel.autoReduceWhitePoint) {
+            [triggers addObject:dt_str("Reduce White Point")];
+        }
+        if (gModel.autoNightShift) {
+            [triggers addObject:dt_str("Night Shift")];
+        }
+        if (gModel.autoBrightnessEnabled) {
+            [triggers addObject:[NSString stringWithFormat:dt_str("Below %d%%"), (int)llround(gModel.brightnessThreshold * 100.0)]];
+        }
+        if (triggers.count == 1 && schedActive) {
+            subtitle.text = [NSString stringWithFormat:dt_str("Standby - Schedule %@ to %@"),
+                             dt_formatMinutes(gModel.scheduleStartMinutes),
+                             dt_formatMinutes(gModel.scheduleEndMinutes)];
+        } else if (triggers.count > 0) {
+            subtitle.text = [NSString stringWithFormat:dt_str("Standby - %@"), [triggers componentsJoinedByString:dt_str(", ")]];
+        } else {
+            subtitle.text = [NSString stringWithFormat:dt_str("Off - %@ ready"), pat];
+        }
     }
 }
 
@@ -681,9 +705,7 @@ static void dt_switchChanged(id self, SEL _cmd, UISwitch *sender) {
             if (tv && wasOn != on) {
                 UITableViewCell *hdr = [tv cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:5]];
                 if (hdr && hdr.detailTextLabel) {
-                    hdr.detailTextLabel.text = on
-                        ? [NSString stringWithFormat:dt_str("%@ to %@"), dt_formatMinutes(gModel.scheduleStartMinutes), dt_formatMinutes(gModel.scheduleEndMinutes)]
-                        : dt_str("");
+                    hdr.detailTextLabel.text = dt_scheduleDetailText();
                 }
                 NSArray *paths = @[
                     [NSIndexPath indexPathForRow:1 inSection:5],
@@ -801,9 +823,7 @@ static void dt_datePickerChanged(id self, SEL _cmd, UIDatePicker *sender) {
     UITableView *tv = objc_getAssociatedObject(self, &kTableViewKey);
     UITableViewCell *hdr = [tv cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:5]];
     if (hdr && hdr.detailTextLabel) {
-        hdr.detailTextLabel.text = [NSString stringWithFormat:dt_str("%@ to %@"),
-                                    dt_formatMinutes(gModel.scheduleStartMinutes),
-                                    dt_formatMinutes(gModel.scheduleEndMinutes)];
+        hdr.detailTextLabel.text = dt_scheduleDetailText();
     }
 }
 
@@ -886,7 +906,7 @@ static NSString *dt_titleForFooter(id self, SEL _cmd, UITableView *tv, NSInteger
             return dt_str("Off hides DimTarsier while an app is open. On forces it on. Toggling from Control Center or shaking overrides the rule until you leave the app. Rules pause on the Lock Screen.");
         case kSecReset: {
             NSString *ver = [dt_prefsBundle().infoDictionary objectForKey:dt_str("CFBundleShortVersionString")];
-            if (![ver isKindOfClass:[NSString class]] || ver.length == 0) ver = dt_str("1.3.7");
+            if (![ver isKindOfClass:[NSString class]] || ver.length == 0) ver = dt_str("1.3.8");
             return [NSString stringWithFormat:dt_str("DimTarsier v%@"), ver];
         }
         default:
@@ -1159,10 +1179,7 @@ static UITableViewCell *dt_cellForRow(id self, SEL _cmd, UITableView *tv, NSInde
 
     if (sec == kSecSchedule) {
         if (row == 0) {
-            NSString *sub = gModel.scheduleEnabled
-                ? [NSString stringWithFormat:dt_str("%@ to %@"), dt_formatMinutes(gModel.scheduleStartMinutes), dt_formatMinutes(gModel.scheduleEndMinutes)]
-                : dt_str("");
-            return dt_makeSwitchCell(self, tv, dt_str("Scheduled"), sub, kTagSwitchSchedule, gModel.scheduleEnabled);
+            return dt_makeSwitchCell(self, tv, dt_str("Scheduled"), dt_scheduleDetailText(), kTagSwitchSchedule, gModel.scheduleEnabled);
         }
         if (row == 1) {
             return dt_makeTimePickerCell(self, dt_str("From"), kTagPickerStart, gModel.scheduleStartMinutes);
@@ -1404,8 +1421,14 @@ static void dt_apps_clearAll(UIViewController *self, SEL _cmd, id sender) {
         [rules removeAllObjects];
         dt_saveAppRules(rules);
         dt_apps_updateClearButton(self);
+        NSArray *all = objc_getAssociatedObject(self, &kAppsAllKey);
+        if (all) {
+            NSArray *resorted = [all sortedArrayUsingFunction:dt_appEntryCompare context:(__bridge void *)rules];
+            objc_setAssociatedObject(self, &kAppsAllKey, resorted, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
         UITableView *tv = objc_getAssociatedObject(self, &kAppsTableKey);
-        [tv reloadData];
+        UISearchBar *search = [tv.tableHeaderView isKindOfClass:[UISearchBar class]] ? (UISearchBar *)tv.tableHeaderView : nil;
+        dt_apps_applyFilter(self, search.text);
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
@@ -1636,10 +1659,16 @@ static void dt_registerMeshPickerController(void) {
 
 static char kCCPatTableKey;
 
+static void dt_ccpat_updateSelectAllButton(UIViewController *self) {
+    NSInteger count = dt_countCCMeshCycleMask(gModel.ccMeshCycleMask);
+    self.navigationItem.rightBarButtonItem.enabled = (count < DT_MESH_PATTERN_COUNT);
+}
+
 static void dt_ccpat_selectAll(UIViewController *self, SEL _cmd, id sender) {
     (void)_cmd; (void)sender;
     gModel.ccMeshCycleMask = dt_defaultCCMeshCycleMask();
     dt_saveIntKey(kDTKeyCCMeshCycleMask, gModel.ccMeshCycleMask);
+    dt_ccpat_updateSelectAllButton(self);
     UITableView *tv = objc_getAssociatedObject(self, &kCCPatTableKey);
     [tv reloadData];
 }
@@ -1668,6 +1697,7 @@ static void dt_ccpat_viewDidLoad(UIViewController *self, SEL _cmd) {
     tv.delegate = (id<UITableViewDelegate>)self;
     [self.view addSubview:tv];
     objc_setAssociatedObject(self, &kCCPatTableKey, tv, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    dt_ccpat_updateSelectAllButton(self);
 }
 
 static NSInteger dt_ccpat_numberOfSections(UIViewController *self, SEL _cmd, UITableView *tv) {
@@ -1730,6 +1760,7 @@ static void dt_ccpat_didSelectRow(UIViewController *self, SEL _cmd, UITableView 
     }
     gModel.ccMeshCycleMask = nextMask;
     dt_saveIntKey(kDTKeyCCMeshCycleMask, gModel.ccMeshCycleMask);
+    dt_ccpat_updateSelectAllButton(self);
     [tv reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
 }
 
