@@ -799,14 +799,42 @@ static void dt_segmentChanged(id self, SEL _cmd, UISegmentedControl *sender) {
         }
     } else if (sender.tag == kTagSegTintMode) {
         gModel.tintMode = sender.selectedSegmentIndex;
-        dt_saveIntKey(kDTKeyTintMode, gModel.tintMode);
+        BOOL restoredIntensity = NO;
+        if (gModel.tintMode != DTTintModeOff && (!isfinite(gModel.tintIntensity) || gModel.tintIntensity <= 0.001)) {
+            gModel.tintIntensity = 0.50;
+            restoredIntensity = YES;
+        }
+        CFStringRef domain = CFStringCreateWithCString(kCFAllocatorDefault, kDTPrefsDomainC, kCFStringEncodingUTF8);
+        if (domain) {
+            dt_writeInt(domain, kDTKeyTintMode, gModel.tintMode);
+            if (restoredIntensity) {
+                dt_writeDouble(domain, kDTKeyTintIntensity, gModel.tintIntensity);
+            }
+            CFRelease(domain);
+            dt_requestPrefsFlush(YES);
+        }
         if (gModel.tintMode != DTTintModeOff) {
             dt_autoEnableFromPrefs(self);
         }
         dt_applyTintSegmentStyle(sender, gModel.tintMode);
         UITableView *tv = objc_getAssociatedObject(self, &kTableViewKey);
         UITableViewCell *c = [tv cellForRowAtIndexPath:[NSIndexPath indexPathForRow:2 inSection:3]];
-        if (c) dt_applyCellEnabledState(c, gModel.tintMode != DTTintModeOff);
+        if (c) {
+            if (restoredIntensity) {
+                NSString *pct = [NSString stringWithFormat:dt_str("%d%%"), (int)llround(gModel.tintIntensity * 100.0)];
+                UILabel *vLbl = [c.contentView viewWithTag:901];
+                if (vLbl) vLbl.text = pct;
+                for (UIView *sub in c.contentView.subviews) {
+                    if ([sub isKindOfClass:[UISlider class]]) {
+                        UISlider *sl = (UISlider *)sub;
+                        sl.value = (float)gModel.tintIntensity;
+                        sl.accessibilityValue = pct;
+                        break;
+                    }
+                }
+            }
+            dt_applyCellEnabledState(c, gModel.tintMode != DTTintModeOff);
+        }
     }
     dt_updateHeaderSubtitle(self);
 }
@@ -948,7 +976,7 @@ static NSString *dt_titleForFooter(id self, SEL _cmd, UITableView *tv, NSInteger
             return dt_str("Off hides DimTarsier while an app is open. On forces it on. Toggling from Control Center or shaking overrides the rule until you leave the app. Rules pause on the Lock Screen.");
         case kSecReset: {
             NSString *ver = [dt_prefsBundle().infoDictionary objectForKey:dt_str("CFBundleShortVersionString")];
-            if (![ver isKindOfClass:[NSString class]] || ver.length == 0) ver = dt_str("1.3.9");
+            if (![ver isKindOfClass:[NSString class]] || ver.length == 0) ver = dt_str("1.3.10");
             return [NSString stringWithFormat:dt_str("DimTarsier v%@"), ver];
         }
         default:
@@ -1009,7 +1037,6 @@ static UITableViewCell *dt_makeSliderCell(id self, UITableView *tv, NSString *ti
         vLbl.textAlignment = NSTextAlignmentRight;
 
         UISlider *sl = [[UISlider alloc] init];
-        sl.tag = 902;
         sl.translatesAutoresizingMaskIntoConstraints = NO;
         sl.minimumTrackTintColor = dt_accentColor();
         [sl addTarget:self action:sel_registerName("dtSliderChanged:") forControlEvents:UIControlEventValueChanged];
@@ -1059,71 +1086,95 @@ static UITableViewCell *dt_makeSliderCell(id self, UITableView *tv, NSString *ti
 }
 
 static UITableViewCell *dt_makeSegmentCell(id self, UITableView *tv, NSString *title, NSArray<NSString *> *items, NSInteger tag, NSInteger selectedIdx) {
-    (void)tv;
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    NSString *cid = [NSString stringWithFormat:dt_str("DTSegCell_%ld"), (long)tag];
+    UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:cid];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:cid];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
 
-    UILabel *tLbl = [[UILabel alloc] init];
-    tLbl.translatesAutoresizingMaskIntoConstraints = NO;
-    tLbl.text = title;
-    tLbl.font = [UIFont systemFontOfSize:15 weight:UIFontWeightRegular];
-    tLbl.textColor = [UIColor secondaryLabelColor];
+        UILabel *tLbl = [[UILabel alloc] init];
+        tLbl.tag = 910;
+        tLbl.translatesAutoresizingMaskIntoConstraints = NO;
+        tLbl.font = [UIFont systemFontOfSize:15 weight:UIFontWeightRegular];
+        tLbl.textColor = [UIColor secondaryLabelColor];
 
-    UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:items];
-    seg.translatesAutoresizingMaskIntoConstraints = NO;
-    seg.tag = tag;
-    seg.selectedSegmentIndex = selectedIdx;
-    [seg addTarget:self action:sel_registerName("dtSegmentChanged:") forControlEvents:UIControlEventValueChanged];
+        UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:items];
+        seg.translatesAutoresizingMaskIntoConstraints = NO;
+        seg.tag = tag;
+        [seg addTarget:self action:sel_registerName("dtSegmentChanged:") forControlEvents:UIControlEventValueChanged];
 
-    [cell.contentView addSubview:tLbl];
-    [cell.contentView addSubview:seg];
+        [cell.contentView addSubview:tLbl];
+        [cell.contentView addSubview:seg];
 
-    [NSLayoutConstraint activateConstraints:@[
-        [tLbl.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:10],
-        [tLbl.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
-        [tLbl.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
+        [NSLayoutConstraint activateConstraints:@[
+            [tLbl.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:10],
+            [tLbl.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
+            [tLbl.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
 
-        [seg.topAnchor constraintEqualToAnchor:tLbl.bottomAnchor constant:8],
-        [seg.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
-        [seg.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
-        [seg.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-12],
-        [seg.heightAnchor constraintEqualToConstant:32],
-    ]];
+            [seg.topAnchor constraintEqualToAnchor:tLbl.bottomAnchor constant:8],
+            [seg.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
+            [seg.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
+            [seg.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-12],
+            [seg.heightAnchor constraintEqualToConstant:32],
+        ]];
+    }
+    UILabel *tLbl = [cell.contentView viewWithTag:910];
+    if (tLbl) tLbl.text = title;
+    for (UIView *sub in cell.contentView.subviews) {
+        if ([sub isKindOfClass:[UISegmentedControl class]]) {
+            UISegmentedControl *seg = (UISegmentedControl *)sub;
+            seg.tag = tag;
+            seg.selectedSegmentIndex = selectedIdx;
+            break;
+        }
+    }
     return cell;
 }
 
-static UITableViewCell *dt_makeTimePickerCell(id self, NSString *title, NSInteger tag, NSInteger minutes) {
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+static UITableViewCell *dt_makeTimePickerCell(id self, UITableView *tv, NSString *title, NSInteger tag, NSInteger minutes) {
+    NSString *cid = dt_str("DTTimePickerCell");
+    UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:cid];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:cid];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
 
-    UILabel *lbl = [[UILabel alloc] init];
-    lbl.translatesAutoresizingMaskIntoConstraints = NO;
-    lbl.text = title;
-    lbl.font = [UIFont systemFontOfSize:17 weight:UIFontWeightRegular];
-    lbl.textColor = [UIColor labelColor];
+        UILabel *lbl = [[UILabel alloc] init];
+        lbl.tag = 920;
+        lbl.translatesAutoresizingMaskIntoConstraints = NO;
+        lbl.font = [UIFont systemFontOfSize:17 weight:UIFontWeightRegular];
+        lbl.textColor = [UIColor labelColor];
 
-    UIDatePicker *picker = [[UIDatePicker alloc] init];
-    picker.translatesAutoresizingMaskIntoConstraints = NO;
-    picker.datePickerMode = UIDatePickerModeTime;
-    if (@available(iOS 14.0, *)) {
-        picker.preferredDatePickerStyle = UIDatePickerStyleCompact;
+        UIDatePicker *picker = [[UIDatePicker alloc] init];
+        picker.translatesAutoresizingMaskIntoConstraints = NO;
+        picker.datePickerMode = UIDatePickerModeTime;
+        if (@available(iOS 14.0, *)) {
+            picker.preferredDatePickerStyle = UIDatePickerStyleCompact;
+        }
+        picker.tintColor = dt_accentColor();
+        [picker addTarget:self action:sel_registerName("dtDatePickerChanged:") forControlEvents:UIControlEventValueChanged];
+
+        [cell.contentView addSubview:lbl];
+        [cell.contentView addSubview:picker];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [cell.contentView.heightAnchor constraintGreaterThanOrEqualToConstant:48.0],
+            [lbl.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16.0],
+            [lbl.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
+            [picker.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16.0],
+            [picker.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
+            [picker.leadingAnchor constraintGreaterThanOrEqualToAnchor:lbl.trailingAnchor constant:12.0],
+        ]];
     }
-    picker.tintColor = dt_accentColor();
-    picker.tag = tag;
-    picker.date = dt_dateFromMinutes(minutes);
-    [picker addTarget:self action:sel_registerName("dtDatePickerChanged:") forControlEvents:UIControlEventValueChanged];
-
-    [cell.contentView addSubview:lbl];
-    [cell.contentView addSubview:picker];
-
-    [NSLayoutConstraint activateConstraints:@[
-        [cell.contentView.heightAnchor constraintGreaterThanOrEqualToConstant:48.0],
-        [lbl.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16.0],
-        [lbl.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
-        [picker.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16.0],
-        [picker.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
-        [picker.leadingAnchor constraintGreaterThanOrEqualToAnchor:lbl.trailingAnchor constant:12.0],
-    ]];
+    UILabel *lbl = [cell.contentView viewWithTag:920];
+    if (lbl) lbl.text = title;
+    for (UIView *sub in cell.contentView.subviews) {
+        if ([sub isKindOfClass:[UIDatePicker class]]) {
+            UIDatePicker *picker = (UIDatePicker *)sub;
+            picker.tag = tag;
+            picker.date = dt_dateFromMinutes(minutes);
+            break;
+        }
+    }
     return cell;
 }
 
@@ -1140,7 +1191,12 @@ static UITableViewCell *dt_cellForRow(id self, SEL _cmd, UITableView *tv, NSInde
     }
 
     if (sec == kSecMesh) {
-        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+        NSString *cid = dt_str("DTDisclosureCell");
+        UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:cid];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:cid];
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        }
         if (row == 0) {
             cell.textLabel.text = dt_str("Mesh Pattern");
             cell.detailTextLabel.text = dt_str(dt_patternShortName(gModel.meshPattern));
@@ -1151,7 +1207,6 @@ static UITableViewCell *dt_cellForRow(id self, SEL _cmd, UITableView *tv, NSInde
                 ? [NSString stringWithFormat:dt_str("All (%ld)"), (long)count]
                 : [NSString stringWithFormat:dt_str("%ld selected"), (long)count];
         }
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
 
@@ -1210,12 +1265,16 @@ static UITableViewCell *dt_cellForRow(id self, SEL _cmd, UITableView *tv, NSInde
     }
 
     if (sec == kSecApps) {
-        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+        NSString *cid = dt_str("DTDisclosureCell");
+        UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:cid];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:cid];
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        }
         cell.textLabel.text = dt_str("App Rules");
         cell.detailTextLabel.text = (gModel.appRuleCount > 0)
             ? [NSString stringWithFormat:dt_str("%ld configured"), (long)gModel.appRuleCount]
             : dt_str("None");
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
 
@@ -1224,13 +1283,18 @@ static UITableViewCell *dt_cellForRow(id self, SEL _cmd, UITableView *tv, NSInde
             return dt_makeSwitchCell(self, tv, dt_str("Scheduled"), dt_scheduleDetailText(), kTagSwitchSchedule, gModel.scheduleEnabled);
         }
         if (row == 1) {
-            return dt_makeTimePickerCell(self, dt_str("From"), kTagPickerStart, gModel.scheduleStartMinutes);
+            return dt_makeTimePickerCell(self, tv, dt_str("From"), kTagPickerStart, gModel.scheduleStartMinutes);
         }
-        return dt_makeTimePickerCell(self, dt_str("To"), kTagPickerEnd, gModel.scheduleEndMinutes);
+        return dt_makeTimePickerCell(self, tv, dt_str("To"), kTagPickerEnd, gModel.scheduleEndMinutes);
     }
 
     // kSecReset
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    NSString *rcid = dt_str("DTResetCell");
+    UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:rcid];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:rcid];
+        cell.textLabel.textAlignment = NSTextAlignmentCenter;
+    }
     if (gResetConfirmState == 1) {
         cell.textLabel.text = dt_str("Tap Again to Confirm Reset");
         cell.textLabel.textColor = [UIColor systemRedColor];
@@ -1338,12 +1402,21 @@ static void dt_viewWillAppear(UIViewController *self, SEL _cmd, BOOL animated) {
     dt_syncVisibleCellsInPlace(self);
 }
 
+static void dt_viewWillDisappear(UIViewController *self, SEL _cmd, BOOL animated) {
+    struct objc_super sup = { self, gPSViewControllerClass };
+    ((void (*)(struct objc_super *, SEL, BOOL))objc_msgSendSuper)(&sup, _cmd, animated);
+    if (gPrefsFlushPending) {
+        dt_requestPrefsFlush(YES);
+    }
+}
+
 #pragma mark - Per-App Rules Controller
 
 static char kAppsAllKey;
 static char kAppsFilteredKey;
 static char kAppsTableKey;
 static char kAppsIconCacheKey;
+static char kAppsIconLoadingKey;
 static char kAppsRulesKey;
 static char kSegBundleIDKey;
 
@@ -1400,16 +1473,59 @@ static NSArray *dt_loadInstalledApps(NSDictionary *rules) {
     return [out sortedArrayUsingFunction:dt_appEntryCompare context:(__bridge void *)rules];
 }
 
-static UIImage *dt_iconForBundleID(UIViewController *self, NSString *bid) {
-    NSMutableDictionary *cache = objc_getAssociatedObject(self, &kAppsIconCacheKey);
-    UIImage *img = cache[bid];
-    if (img) return img;
-    SEL sel = sel_registerName("_applicationIconImageForBundleIdentifier:format:scale:");
-    if ([UIImage respondsToSelector:sel]) {
-        img = ((id (*)(id, SEL, id, int, CGFloat))objc_msgSend)([UIImage class], sel, bid, 0, [UIScreen mainScreen].scale);
-    }
-    if (img && cache) cache[bid] = img;
-    return img;
+static UIImage *dt_appIconPlaceholder(void) {
+    static UIImage *placeholder = nil;
+    if (placeholder) return placeholder;
+    CGFloat pt = 29.0;
+    CGFloat scale = [UIScreen mainScreen].scale;
+    if (scale < 1.0) scale = 2.0;
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(pt, pt), NO, scale);
+    UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, pt, pt) cornerRadius:6.5];
+    [[UIColor colorWithWhite:0.5 alpha:0.12] setFill];
+    [p fill];
+    placeholder = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return placeholder;
+}
+
+static void dt_requestIconForBundleID(UIViewController *self, NSString *bid) {
+    if (bid.length == 0) return;
+    NSMutableSet *loading = objc_getAssociatedObject(self, &kAppsIconLoadingKey);
+    if (!loading || [loading containsObject:bid]) return;
+    [loading addObject:bid];
+
+    CGFloat scale = [UIScreen mainScreen].scale;
+    if (scale < 1.0) scale = 2.0;
+    __weak UIViewController *weakSelf = self;
+    NSString *bidCopy = [bid copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        UIImage *decoded = nil;
+        SEL sel = sel_registerName("_applicationIconImageForBundleIdentifier:format:scale:");
+        if ([UIImage respondsToSelector:sel]) {
+            decoded = ((id (*)(id, SEL, id, int, CGFloat))objc_msgSend)([UIImage class], sel, bidCopy, 0, scale);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIViewController *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            NSMutableSet *inFlight = objc_getAssociatedObject(strongSelf, &kAppsIconLoadingKey);
+            [inFlight removeObject:bidCopy];
+            NSMutableDictionary *cache = objc_getAssociatedObject(strongSelf, &kAppsIconCacheKey);
+            if (cache) {
+                cache[bidCopy] = decoded ? (id)decoded : (id)[NSNull null];
+            }
+            if (!decoded) return;
+            UITableView *tv = objc_getAssociatedObject(strongSelf, &kAppsTableKey);
+            for (UITableViewCell *visCell in tv.visibleCells) {
+                UIView *acc = visCell.accessoryView;
+                NSString *cellBid = acc ? objc_getAssociatedObject(acc, &kSegBundleIDKey) : nil;
+                if (cellBid && [cellBid isEqualToString:bidCopy]) {
+                    visCell.imageView.image = decoded;
+                    [visCell setNeedsLayout];
+                    break;
+                }
+            }
+        });
+    });
 }
 
 static void dt_saveAppRules(NSDictionary *rules) {
@@ -1506,6 +1622,7 @@ static void dt_apps_viewDidLoad(UIViewController *self, SEL _cmd) {
     NSMutableDictionary *rules = stored ? [stored mutableCopy] : [NSMutableDictionary dictionary];
     objc_setAssociatedObject(self, &kAppsRulesKey, rules, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(self, &kAppsIconCacheKey, [NSMutableDictionary dictionary], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(self, &kAppsIconLoadingKey, [NSMutableSet set], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     UITableView *tv = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped];
     tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -1591,7 +1708,16 @@ static UITableViewCell *dt_apps_cellForRow(UIViewController *self, SEL _cmd, UIT
 
     cell.textLabel.text = name;
     cell.detailTextLabel.text = bid;
-    cell.imageView.image = bid ? dt_iconForBundleID(self, bid) : nil;
+    NSMutableDictionary *iconCache = objc_getAssociatedObject(self, &kAppsIconCacheKey);
+    id cachedIcon = bid ? iconCache[bid] : nil;
+    if ([cachedIcon isKindOfClass:[UIImage class]]) {
+        cell.imageView.image = (UIImage *)cachedIcon;
+    } else {
+        cell.imageView.image = dt_appIconPlaceholder();
+        if (bid && !cachedIcon) {
+            dt_requestIconForBundleID(self, bid);
+        }
+    }
 
     UISegmentedControl *seg = (UISegmentedControl *)cell.accessoryView;
     seg.selectedSegmentIndex = rule;
@@ -1911,6 +2037,7 @@ static void dt_registerPreferenceController(void) {
 
     class_addMethod(cls, @selector(viewDidLoad), (IMP)dt_viewDidLoad, "v@:");
     class_addMethod(cls, @selector(viewWillAppear:), (IMP)dt_viewWillAppear, "v@:B");
+    class_addMethod(cls, @selector(viewWillDisappear:), (IMP)dt_viewWillDisappear, "v@:B");
     class_addMethod(cls, sel_registerName("dtSwitchChanged:"), (IMP)dt_switchChanged, "v@:@");
     class_addMethod(cls, sel_registerName("dtSegmentChanged:"), (IMP)dt_segmentChanged, "v@:@");
     class_addMethod(cls, sel_registerName("dtSliderChanged:"), (IMP)dt_sliderChanged, "v@:@");

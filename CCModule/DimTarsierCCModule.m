@@ -162,6 +162,7 @@ static NSInteger dtcc_readTintMode(void) {
         val = dt_readInt(domain, kDTKeyTintMode, DTTintModeOff);
         CFRelease(domain);
     }
+    if (val < DTTintModeOff || val > DTTintModeRed) val = DTTintModeOff;
     return val;
 }
 
@@ -226,15 +227,23 @@ static NSString *dtcc_dimReadoutText(double dimAmount) {
     return [NSString stringWithFormat:dt_str("Dim %d%%"), pct];
 }
 
-static void dtcc_syncVCState(UIViewController *vc) {
+static void dtcc_syncSelectedState(UIViewController *vc) {
     if (!vc) return;
     BOOL active = dtcc_readActiveState();
     SEL selSetSelected = sel_registerName("setSelected:");
     if ([vc respondsToSelector:selSetSelected]) {
         ((void (*)(id, SEL, BOOL))objc_msgSend)(vc, selSetSelected, active);
     }
+}
 
-    // Single synchronized read for dim, tint and mesh
+static void dtcc_syncVCState(UIViewController *vc) {
+    if (!vc) return;
+    dtcc_syncSelectedState(vc);
+
+    NSNumber *exp = objc_getAssociatedObject(vc, &kIsExpandedKey);
+    if (![exp boolValue]) return;
+
+    // Single synchronized read for dim, tint and mesh while expanded
     double dim = 0.0;
     NSInteger tint = DTTintModeOff;
     NSInteger mesh = DTMeshPatternCheckerboard50;
@@ -246,8 +255,9 @@ static void dtcc_syncVCState(UIViewController *vc) {
         mesh = dt_readInt(domain, kDTKeyMeshPattern, DTMeshPatternCheckerboard50);
         CFRelease(domain);
     }
-    if (dim < 0.0) dim = 0.0;
+    if (!isfinite(dim) || dim < 0.0) dim = 0.0;
     if (dim > 0.85) dim = 0.85;
+    if (tint < DTTintModeOff || tint > DTTintModeRed) tint = DTTintModeOff;
     if (!dt_isValidMeshPattern(mesh)) mesh = DTMeshPatternCheckerboard50;
 
     UIControl *slider = objc_getAssociatedObject(vc, &kSliderKey);
@@ -701,7 +711,7 @@ static void dtvc_sliderValueChanged(UIViewController *self, SEL _cmd, UIControl 
     if (![slider respondsToSelector:selVal]) return;
 
     float norm = ((float (*)(id, SEL))objc_msgSend)(slider, selVal);
-    if (norm < 0.0f) norm = 0.0f;
+    if (!isfinite(norm) || norm < 0.0f) norm = 0.0f;
     if (norm > 1.0f) norm = 1.0f;
 
     gCCPendingDim = (double)norm * 0.85;
@@ -730,7 +740,7 @@ static void dtvc_tintBtnTapped(UIViewController *self, SEL _cmd, UIButton *sende
         dt_writeInt(domain, kDTKeyTintMode, nextTint);
         if (nextTint != DTTintModeOff) {
             double intensity = dt_readDouble(domain, kDTKeyTintIntensity, 0.50);
-            if (intensity <= 0.001) {
+            if (!isfinite(intensity) || intensity <= 0.001) {
                 dt_writeDouble(domain, kDTKeyTintIntensity, 0.50);
             }
         }

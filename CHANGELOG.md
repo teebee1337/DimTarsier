@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.10 - 2026-12-18 05:55
+
+- Guarded wake-up Auto Brightness against transient `0.0` backlight readings right after screen wake with a short post-wake recheck, preventing daylight flashes.
+- Switched schedule boundary calculation to `NSCalendar` time matching so 23h/25h DST transition nights fire on time.
+- Hardened the Control Center module with `isfinite()` and tint-mode bounds checks, and skipped preference sync and hidden control updates while collapsed.
+- Settings: restore Tint Strength to 50% when enabling a Color Filter from 0% (matching Control Center), load App Rules icons asynchronously with a fixed-size placeholder, flush pending slider debounces in `viewWillDisappear:`, and add reuse identifiers to root table cells.
+
 ## 1.3.9 - 2026-12-17 19:52
 
 - Performance & hardening: fixed 32-bit `int` ABI cast for `-[TUCall status]` on arm64/arm64e, tightened shake reversal window so same-direction jolts cannot extend the timeout, load installed apps asynchronously in App Rules (with race-safe re-sorting if Clear All is tapped mid-load), skip expanded CC layout passes while collapsed, guard section-footer resize against off-screen table updates, clamp float and schedule preferences with `isfinite()` in both tweak and Settings, hide the dim layer at 0%, and trim unused calendar units in schedule calculation.

@@ -65,6 +65,8 @@ static BOOL gAutoSuppressedByUser = NO;
 static BOOL gBrightnessTriggerOn = NO;
 static BOOL gScreenBlanked = NO;
 static BOOL gSkipNextFadeIn = NO;
+static BOOL gWakeBrightnessGuard = NO;
+static uint64_t gWakeRecheckGen = 0;
 static NSString *gFrontAppID = nil;
 static BOOL gAppRuleOverridden = NO;
 static BOOL gCallOverridden = NO;
@@ -257,11 +259,12 @@ static float dt_currentBrightness(void) {
     SEL selBacklight = sel_registerName("_backlightLevel");
     if ([dev respondsToSelector:selBacklight]) {
         float lvl = ((float (*)(id, SEL))objc_msgSend)(dev, selBacklight);
-        if (lvl >= 0.0f && lvl <= 1.0f) {
+        if (isfinite(lvl) && lvl >= 0.0f && lvl <= 1.0f) {
             return lvl;
         }
     }
-    return (float)[UIScreen mainScreen].brightness;
+    float sb = (float)[UIScreen mainScreen].brightness;
+    return (isfinite(sb) && sb >= 0.0f && sb <= 1.0f) ? sb : 0.5f;
 }
 
 static BOOL dt_isReduceWhitePointEnabled(void) {
@@ -298,20 +301,38 @@ static NSTimeInterval dt_secondsUntilNextScheduleBoundary(void) {
 
     NSDate *now = [NSDate date];
     NSCalendar *cal = [NSCalendar currentCalendar];
+    NSInteger boundaries[2] = { start, end };
+    NSTimeInterval best = 0.0;
+
+    // Use NSCalendar matching so 23h/25h DST transition nights stay exact
+    for (NSInteger i = 0; i < 2; i++) {
+        NSDateComponents *target = [[NSDateComponents alloc] init];
+        target.hour = boundaries[i] / 60;
+        target.minute = boundaries[i] % 60;
+        target.second = 0;
+        NSDate *next = [cal nextDateAfterDate:now
+                           matchingComponents:target
+                                      options:NSCalendarMatchNextTime];
+        if (next) {
+            NSTimeInterval delta = [next timeIntervalSinceDate:now];
+            if (delta > 0.0 && delta <= 26.0 * 3600.0 && (best <= 0.0 || delta < best)) {
+                best = delta;
+            }
+        }
+    }
+    if (best > 0.0) return best;
+
     NSDateComponents *comps = [cal components:(NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond) fromDate:now];
     NSInteger nowSec = comps.hour * 3600 + comps.minute * 60 + comps.second;
-    NSInteger startSec = start * 60;
-    NSInteger endSec = end * 60;
-    NSInteger best = 24 * 3600 + 1;
-
-    NSInteger boundaries[2] = { startSec, endSec };
+    NSInteger secBoundaries[2] = { start * 60, end * 60 };
+    NSInteger fallback = 24 * 3600 + 1;
     for (NSInteger i = 0; i < 2; i++) {
-        NSInteger delta = boundaries[i] - nowSec;
+        NSInteger delta = secBoundaries[i] - nowSec;
         if (delta <= 0) delta += 24 * 3600;
-        if (delta < best) best = delta;
+        if (delta < fallback) fallback = delta;
     }
-    if (best <= 0 || best > 24 * 3600) return 0.0;
-    return (NSTimeInterval)best;
+    if (fallback <= 0 || fallback > 24 * 3600) return 0.0;
+    return (NSTimeInterval)fallback;
 }
 
 static BOOL dt_isNightShiftActive(void) {
@@ -440,11 +461,20 @@ static BOOL dt_isInCall(void) {
     return NO;
 }
 
+static void dt_mainWakeBrightnessRecheck(void *ctx);
+
 static BOOL dt_evaluateAutoTriggers(void) {
     // Brightness trigger with hysteresis: on at <= threshold, off only above threshold + 3%
     if (gAutoBrightnessEnabled) {
         double b = (double)dt_currentBrightness();
-        if (gBrightnessTriggerOn) {
+        // Right at screen wake, _backlightLevel can transiently report 0.0 before ramping up.
+        // Keep the previous brightness latch and re-check shortly after so daylight wakes don't flash.
+        if (gWakeBrightnessGuard && b <= 0.0005) {
+            gWakeRecheckGen++;
+            uint64_t gen = gWakeRecheckGen;
+            dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                             dispatch_get_main_queue(), (void *)(uintptr_t)gen, dt_mainWakeBrightnessRecheck);
+        } else if (gBrightnessTriggerOn) {
             if (b > gBrightnessThreshold + 0.03) gBrightnessTriggerOn = NO;
         } else if (b <= gBrightnessThreshold + 0.005) {
             gBrightnessTriggerOn = YES;
@@ -1440,17 +1470,30 @@ static void dt_readScreenBlankedState(void) {
     }
 }
 
+static void dt_mainWakeBrightnessRecheck(void *ctx) {
+    uint64_t gen = (uint64_t)(uintptr_t)ctx;
+    @autoreleasepool {
+        if (gen != gWakeRecheckGen) return;
+        if (!gScreenBlanked && gAutoBrightnessEnabled && gSpringBoardReady) {
+            dt_updateStateAndOverlay();
+        }
+    }
+}
+
 static void dt_mainScreenBlankedChanged(void *ctx) {
     (void)ctx;
     @autoreleasepool {
         dt_readScreenBlankedState();
         if (gScreenBlanked) {
+            gWakeRecheckGen++;
             dt_updateTimers();
         } else {
             // Timers do not fire while asleep: re-check schedule, brightness and Night Shift on wake,
             // applying the overlay immediately with no fade-in so the screen never flashes bright
             gSkipNextFadeIn = YES;
+            gWakeBrightnessGuard = YES;
             dt_updateStateAndOverlay();
+            gWakeBrightnessGuard = NO;
             gSkipNextFadeIn = NO;
         }
     }
