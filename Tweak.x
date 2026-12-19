@@ -67,6 +67,7 @@ static BOOL gScreenBlanked = NO;
 static BOOL gSkipNextFadeIn = NO;
 static BOOL gWakeBrightnessGuard = NO;
 static uint64_t gWakeRecheckGen = 0;
+static uint64_t gNightShiftRecheckGen = 0;
 static NSString *gFrontAppID = nil;
 static BOOL gAppRuleOverridden = NO;
 static BOOL gCallOverridden = NO;
@@ -136,7 +137,7 @@ static BOOL dt_win_canAffectStatusBar(id self, SEL _cmd) {
 
 static BOOL dt_win_shouldCreateSecure(id self, SEL _cmd) {
     (void)self; (void)_cmd;
-    return YES;
+    return gCleanScreenshots;
 }
 
 static BOOL dt_win_canBecomeKey(id self, SEL _cmd) {
@@ -160,18 +161,22 @@ static void dt_win_configureContextOptions(id self, SEL _cmd, NSMutableDictionar
     ((void (*)(struct objc_super *, SEL, id))objc_msgSendSuper)(&sup, _cmd, options);
     if ([options isKindOfClass:[NSMutableDictionary class]]) {
         NSString *key = dt_caContextSecureKey();
-        if (key) options[key] = @YES;
+        if (key) options[key] = @(gCleanScreenshots);
     }
 }
 
 static void dt_ensureBoundContextSecure(UIWindow *win) {
     if (!win) return;
+    SEL selSetWinSecure = sel_registerName("_setSecure:");
+    if ([win respondsToSelector:selSetWinSecure]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(win, selSetWinSecure, gCleanScreenshots);
+    }
     SEL selBound = sel_registerName("_boundContext");
     SEL selSetSecure = sel_registerName("setSecure:");
     if ([win respondsToSelector:selBound]) {
         id ctx = ((id (*)(id, SEL))objc_msgSend)(win, selBound);
         if (ctx && [ctx respondsToSelector:selSetSecure]) {
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, selSetSecure, YES);
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, selSetSecure, gCleanScreenshots);
         }
     }
 }
@@ -280,7 +285,7 @@ static BOOL dt_isReduceWhitePointEnabled(void) {
 
 static BOOL dt_isWithinNightSchedule(void) {
     if (!gScheduleEnabled) return NO;
-    NSCalendar *cal = [NSCalendar currentCalendar];
+    NSCalendar *cal = [NSCalendar autoupdatingCurrentCalendar];
     NSDateComponents *comps = [cal components:(NSCalendarUnitHour | NSCalendarUnitMinute) fromDate:[NSDate date]];
     NSInteger nowMin = comps.hour * 60 + comps.minute;
     NSInteger start = gScheduleStartMinutes;
@@ -300,7 +305,7 @@ static NSTimeInterval dt_secondsUntilNextScheduleBoundary(void) {
     if (start == end) return 0.0;
 
     NSDate *now = [NSDate date];
-    NSCalendar *cal = [NSCalendar currentCalendar];
+    NSCalendar *cal = [NSCalendar autoupdatingCurrentCalendar];
     NSInteger boundaries[2] = { start, end };
     NSTimeInterval best = 0.0;
 
@@ -320,7 +325,10 @@ static NSTimeInterval dt_secondsUntilNextScheduleBoundary(void) {
             }
         }
     }
-    if (best > 0.0) return best;
+    if (best > 0.0) {
+        // Small margin past the :00 boundary prevents early wake from wall/uptime clock skew
+        return (best < 0.5) ? 1.0 : (best + 0.5);
+    }
 
     NSDateComponents *comps = [cal components:(NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond) fromDate:now];
     NSInteger nowSec = comps.hour * 3600 + comps.minute * 60 + comps.second;
@@ -332,7 +340,7 @@ static NSTimeInterval dt_secondsUntilNextScheduleBoundary(void) {
         if (delta < fallback) fallback = delta;
     }
     if (fallback <= 0 || fallback > 24 * 3600) return 0.0;
-    return (NSTimeInterval)fallback;
+    return (NSTimeInterval)fallback + 0.5;
 }
 
 static BOOL dt_isNightShiftActive(void) {
@@ -352,7 +360,11 @@ static BOOL dt_isNightShiftActive(void) {
     uint64_t buf[32];
     memset(buf, 0, sizeof(buf));
     BOOL ok = ((BOOL (*)(id, SEL, void *))objc_msgSend)(gBlueLightClient, sel, buf);
-    if (!ok) return NO;
+    if (!ok) {
+        // CoreBrightness may have restarted; drop the stale client so the next poll recreates it
+        gBlueLightClient = nil;
+        return NO;
+    }
     const uint8_t *bytes = (const uint8_t *)buf;
     return (bytes[0] != 0 && bytes[1] != 0);
 }
@@ -620,8 +632,10 @@ static void dt_layoutOverlayFrames(BOOL force) {
         fixedBounds = screenBounds;
     }
     CGFloat maxDim = MAX(fixedBounds.size.width, fixedBounds.size.height);
+    // Keep coverDim even so gMeshView center - bounds/2 lands on an exact integer origin
+    CGFloat evenMax = ceil(maxDim / 2.0) * 2.0;
     // Oversized square covers 100% of the display in portrait, landscape and during rotation transitions
-    CGRect coverRect = CGRectMake(-24.0, -24.0, maxDim + 48.0, maxDim + 48.0);
+    CGRect coverRect = CGRectMake(-24.0, -24.0, evenMax + 48.0, evenMax + 48.0);
 
     gOverlayWindow.frame = screenBounds;
     if (gTintBackdropView) {
@@ -654,9 +668,6 @@ static void dt_ensureOverlayWindow(void) {
     win.accessibilityElementsHidden = YES;
     win.hidden = YES;
 
-    if ([win respondsToSelector:@selector(_setSecure:)]) {
-        [win _setSecure:YES];
-    }
     dt_ensureBoundContextSecure(win);
 
     Class vcClass = dt_getOverlayVCClass();
@@ -797,9 +808,12 @@ static void dt_fadeHideFired(void *ctx) {
     @autoreleasepool {
         if (gen != gFadeGen) return;
         if (!gIsActive && gOverlayWindow) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
             if (gTintBackdropView) {
                 CALayer *bd = gTintBackdropView.layer;
                 SEL selEnabled = sel_registerName("setEnabled:");
+                bd.filters = nil;
                 gTintBackdropView.hidden = YES;
                 if ([bd respondsToSelector:selEnabled]) {
                     ((void (*)(id, SEL, BOOL))objc_msgSend)(bd, selEnabled, NO);
@@ -808,6 +822,7 @@ static void dt_fadeHideFired(void *ctx) {
                 gAppliedTintStrength = -1.0;
             }
             gOverlayWindow.hidden = YES;
+            [CATransaction commit];
         }
     }
 }
@@ -840,18 +855,22 @@ static void dt_applyVisualSettings(void) {
     if (!gIsActive) {
         if (gOverlayWindow && !gOverlayWindow.hidden) {
             CALayer *root = gOverlayWindow.rootViewController.view.layer;
-            if (root && root.opacity > 0.0f) {
+            BOOL instantHide = (UIAccessibilityIsReduceMotionEnabled() || gScreenBlanked);
+            if (root && root.opacity > 0.0f && !instantHide) {
                 gFadeGen++;
                 dt_animateOverlayOpacity(0.0f);
-                if (UIAccessibilityIsReduceMotionEnabled()) {
-                    dt_fadeHideFired((void *)(uintptr_t)gFadeGen);
-                } else {
-                    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.32 * NSEC_PER_SEC)),
-                                     dispatch_get_main_queue(),
-                                     (void *)(uintptr_t)gFadeGen,
-                                     dt_fadeHideFired);
+                dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.32 * NSEC_PER_SEC)),
+                                 dispatch_get_main_queue(),
+                                 (void *)(uintptr_t)gFadeGen,
+                                 dt_fadeHideFired);
+            } else if (instantHide || !root || ![root animationForKey:dt_str("dtFade")]) {
+                if (root) {
+                    [CATransaction begin];
+                    [CATransaction setDisableActions:YES];
+                    [root removeAnimationForKey:dt_str("dtFade")];
+                    root.opacity = 0.0f;
+                    [CATransaction commit];
                 }
-            } else if (!root || ![root animationForKey:dt_str("dtFade")]) {
                 gFadeGen++;
                 dt_fadeHideFired((void *)(uintptr_t)gFadeGen);
             }
@@ -875,7 +894,7 @@ static void dt_applyVisualSettings(void) {
 
     if (gTintBackdropView) {
         double strength = gTintIntensity;
-        if (strength < 0.0) strength = 0.0;
+        if (!isfinite(strength) || strength < 0.0) strength = 0.0;
         if (strength > 1.0) strength = 1.0;
         NSInteger effectiveTint = (gTintMode == DTTintModeOff || strength <= 0.001) ? DTTintModeOff : gTintMode;
         double effectiveStrength = (effectiveTint == DTTintModeOff) ? 0.0 : strength;
@@ -914,7 +933,8 @@ static void dt_applyVisualSettings(void) {
     }
 
     if (gAppliedPattern != gMeshPattern) {
-        BOOL animatePattern = (gAppliedPattern >= 0 && !gOverlayWindow.hidden && !UIAccessibilityIsReduceMotionEnabled());
+        UIImage *tile = (gMeshPattern == DTMeshPatternNone) ? nil : dt_createMeshTileImage(gMeshPattern);
+        BOOL animatePattern = (gAppliedPattern >= 0 && tile != nil && !gOverlayWindow.hidden && !UIAccessibilityIsReduceMotionEnabled());
         gAppliedPattern = gMeshPattern;
         gShiftStep = 0;
         if (animatePattern) {
@@ -923,7 +943,6 @@ static void dt_applyVisualSettings(void) {
             fade.duration = 0.3;
             [gMeshView.layer addAnimation:fade forKey:dt_str("dtMeshFade")];
         }
-        UIImage *tile = (gMeshPattern == DTMeshPatternNone) ? nil : dt_createMeshTileImage(gMeshPattern);
         gMeshView.hidden = (tile == nil);
         gMeshView.backgroundColor = tile ? [UIColor colorWithPatternImage:tile] : [UIColor clearColor];
     }
@@ -935,6 +954,7 @@ static void dt_applyVisualSettings(void) {
     uint32_t mask = gCleanScreenshots ? 0x2u : 0x0u;
     if (mask != gAppliedUpdateMask) {
         gAppliedUpdateMask = mask;
+        dt_ensureBoundContextSecure(gOverlayWindow);
         SEL selMask = sel_registerName("setDisableUpdateMask:");
         CALayer *maskLayers[5] = {
             gOverlayWindow.layer,
@@ -951,11 +971,12 @@ static void dt_applyVisualSettings(void) {
         }
     }
 
-    // Cancel any pending fade-out hide, then show immediately on wake or fade in smoothly
+    // Cancel any pending fade-out hide, then show immediately on wake/Reduce Motion or fade in smoothly
     gFadeGen++;
     CALayer *root = gOverlayWindow.rootViewController.view.layer;
+    BOOL instantShow = (gSkipNextFadeIn || UIAccessibilityIsReduceMotionEnabled());
     if (gOverlayWindow.hidden) {
-        if (gSkipNextFadeIn) {
+        if (instantShow) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             if (root) {
@@ -977,7 +998,7 @@ static void dt_applyVisualSettings(void) {
         }
         dt_ensureBoundContextSecure(gOverlayWindow);
     } else if (root && root.opacity < 1.0f) {
-        if (gSkipNextFadeIn) {
+        if (instantShow) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             [root removeAnimationForKey:dt_str("dtFade")];
@@ -1045,20 +1066,39 @@ static void dt_shakeTimerFired(void *ctx) {
     (void)ctx;
     @autoreleasepool {
         CMMotionManager *mm = gMotionManager;
-        if (!mm || !mm.isAccelerometerActive) return;
-        CMAccelerometerData *data = mm.accelerometerData;
-        if (!data) return;
-        CMAcceleration a = data.acceleration;
-        double spikeX = a.x;
-        double spikeY = a.y;
-        double spikeZ = a.z;
+        if (!mm) return;
+        double spikeX = 0.0;
+        double spikeY = 0.0;
+        double spikeZ = 0.0;
+        double threshold = 2.35;
+        double reversalDot = -2.0;
+        if (mm.isDeviceMotionActive) {
+            CMDeviceMotion *motion = mm.deviceMotion;
+            if (!motion) return;
+            CMAcceleration ua = motion.userAcceleration;
+            spikeX = ua.x;
+            spikeY = ua.y;
+            spikeZ = ua.z;
+            // Gravity is removed, so vertical and horizontal shakes are symmetric
+            threshold = 1.35;
+            reversalDot = -1.0;
+        } else if (mm.isAccelerometerActive) {
+            CMAccelerometerData *data = mm.accelerometerData;
+            if (!data) return;
+            CMAcceleration a = data.acceleration;
+            spikeX = a.x;
+            spikeY = a.y;
+            spikeZ = a.z;
+        } else {
+            return;
+        }
         double dot = spikeX * gShakeLastSignX + spikeY * gShakeLastSignY + spikeZ * gShakeLastSignZ;
-        double mag2 = a.x * a.x + a.y * a.y + a.z * a.z;
-        if (mag2 > (2.35 * 2.35)) {
+        double mag2 = spikeX * spikeX + spikeY * spikeY + spikeZ * spikeZ;
+        if (mag2 > (threshold * threshold)) {
             CFTimeInterval now = CACurrentMediaTime();
             if (now - gLastShakeSpikeTime > 0.12) {
                 BOOL accepted = NO;
-                BOOL reversal = (gShakeSpikeCount > 0 && dot < -2.0);
+                BOOL reversal = (gShakeSpikeCount > 0 && dot < reversalDot);
                 if (now - gLastShakeSpikeTime <= 0.75 && reversal) {
                     gShakeSpikeCount++;
                     accepted = YES;
@@ -1091,7 +1131,12 @@ static void dt_shakeStartOnQueue(void *ctx) {
         if (!gMotionManager) {
             gMotionManager = [[CMMotionManager alloc] init];
         }
-        if (gMotionManager.isAccelerometerAvailable && !gMotionManager.isAccelerometerActive) {
+        if (gMotionManager.isDeviceMotionAvailable) {
+            if (!gMotionManager.isDeviceMotionActive) {
+                gMotionManager.deviceMotionUpdateInterval = 1.0 / 25.0;
+                [gMotionManager startDeviceMotionUpdates];
+            }
+        } else if (gMotionManager.isAccelerometerAvailable && !gMotionManager.isAccelerometerActive) {
             gMotionManager.accelerometerUpdateInterval = 1.0 / 25.0;
             [gMotionManager startAccelerometerUpdates];
         }
@@ -1106,8 +1151,13 @@ static void dt_shakeStartOnQueue(void *ctx) {
 static void dt_shakeStopOnQueue(void *ctx) {
     (void)ctx;
     @autoreleasepool {
-        if (gMotionManager && gMotionManager.isAccelerometerActive) {
-            [gMotionManager stopAccelerometerUpdates];
+        if (gMotionManager) {
+            if (gMotionManager.isDeviceMotionActive) {
+                [gMotionManager stopDeviceMotionUpdates];
+            }
+            if (gMotionManager.isAccelerometerActive) {
+                [gMotionManager stopAccelerometerUpdates];
+            }
         }
         gShakeSpikeCount = 0;
         gLastShakeSpikeTime = 0.0;
@@ -1149,13 +1199,15 @@ static void dt_updateTimers(void) {
     // dt_updateStateAndOverlay after it fires, so the schedule flips on time instead of lagging.
     BOOL needScheduleTimer = (!gScreenBlanked && gScheduleEnabled && gScheduleStartMinutes != gScheduleEndMinutes);
     if (needScheduleTimer) {
-        NSTimeInterval delay = dt_secondsUntilNextScheduleBoundary();
-        if (delay > 0.0) {
-            if (!gScheduleTimer || gScheduleTimerStart != gScheduleStartMinutes || gScheduleTimerEnd != gScheduleEndMinutes) {
-                if (gScheduleTimer) {
-                    dispatch_source_cancel(gScheduleTimer);
-                    gScheduleTimer = nil;
-                }
+        if (!gScheduleTimer || gScheduleTimerStart != gScheduleStartMinutes || gScheduleTimerEnd != gScheduleEndMinutes) {
+            if (gScheduleTimer) {
+                dispatch_source_cancel(gScheduleTimer);
+                gScheduleTimer = nil;
+                gScheduleTimerStart = -1;
+                gScheduleTimerEnd = -1;
+            }
+            NSTimeInterval delay = dt_secondsUntilNextScheduleBoundary();
+            if (delay > 0.0) {
                 dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
                 if (t) {
                     uint64_t nsec = (uint64_t)(delay * (NSTimeInterval)NSEC_PER_SEC);
@@ -1167,11 +1219,6 @@ static void dt_updateTimers(void) {
                     gScheduleTimerEnd = gScheduleEndMinutes;
                 }
             }
-        } else if (gScheduleTimer) {
-            dispatch_source_cancel(gScheduleTimer);
-            gScheduleTimer = nil;
-            gScheduleTimerStart = -1;
-            gScheduleTimerEnd = -1;
         }
     } else if (gScheduleTimer) {
         dispatch_source_cancel(gScheduleTimer);
@@ -1209,7 +1256,7 @@ static void dt_updateTimers(void) {
     }
 
     // CoreMotion shake-to-disable: ONLY active while DimTarsier is ON and screen is awake.
-    // Start, stop and 20 Hz polling all run on gShakeQueue so CMMotionManager stays single-threaded.
+    // Start, stop and 25 Hz polling all run on gShakeQueue so CMMotionManager stays single-threaded.
     BOOL needShake = (gIsActive && !gScreenBlanked && gShakeToDisable);
     if (needShake) {
         if (!gShakeQueue) {
@@ -1222,8 +1269,8 @@ static void dt_updateTimers(void) {
                 dispatch_async_f(gShakeQueue, NULL, dt_shakeStartOnQueue);
                 dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gShakeQueue);
                 if (t) {
-                    uint64_t nsec = 50ULL * NSEC_PER_MSEC; // 20 Hz with 15 ms coalescing leeway
-                    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, (int64_t)nsec), nsec, 15ULL * NSEC_PER_MSEC);
+                    uint64_t nsec = 40ULL * NSEC_PER_MSEC; // 25 Hz matching sensor rate, 10 ms coalescing leeway
+                    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, (int64_t)nsec), nsec, 10ULL * NSEC_PER_MSEC);
                     dispatch_source_set_event_handler_f(t, dt_shakeTimerFired);
                     dispatch_resume(t);
                     gShakeTimer = t;
@@ -1305,6 +1352,9 @@ static void dt_reloadPreferences(void) {
     gCCMeshCycleMask        = dt_sanitizeCCMeshCycleMask(dt_readInt(domain, kDTKeyCCMeshCycleMask, dt_defaultCCMeshCycleMask()));
 
     if (!dt_isValidMeshPattern(gMeshPattern)) gMeshPattern = DTMeshPatternCheckerboard50;
+    if (gPixelShiftInterval < 10) gPixelShiftInterval = 15;
+    if (gPixelShiftInterval > 300) gPixelShiftInterval = 300;
+    if (gTintMode < DTTintModeOff || gTintMode > DTTintModeRed) gTintMode = DTTintModeOff;
     if (!isfinite(gExtraDimAmount) || gExtraDimAmount < 0.0) gExtraDimAmount = 0.0;
     if (gExtraDimAmount > 0.85) gExtraDimAmount = 0.85;
     if (!isfinite(gTintIntensity) || gTintIntensity < 0.0) gTintIntensity = 0.50;
@@ -1415,42 +1465,65 @@ static void dt_handleCycleMeshRequest(void) {
 
 static void dt_mainReloadPrefs(void *ctx) {
     (void)ctx;
-    @autoreleasepool { dt_reloadPreferences(); }
+    @autoreleasepool {
+        if (!gSpringBoardReady) return;
+        dt_reloadPreferences();
+    }
 }
 
 static void dt_mainHandleToggle(void *ctx) {
     (void)ctx;
-    @autoreleasepool { dt_handleToggleRequest(); }
+    @autoreleasepool {
+        if (!gSpringBoardReady) return;
+        dt_handleToggleRequest();
+    }
 }
 
 static void dt_mainHandleEnable(void *ctx) {
     (void)ctx;
-    @autoreleasepool { dt_handleSetActiveRequest(YES); }
+    @autoreleasepool {
+        if (!gSpringBoardReady) return;
+        dt_handleSetActiveRequest(YES);
+    }
 }
 
 static void dt_mainHandleDisable(void *ctx) {
     (void)ctx;
-    @autoreleasepool { dt_handleSetActiveRequest(NO); }
+    @autoreleasepool {
+        if (!gSpringBoardReady) return;
+        dt_handleSetActiveRequest(NO);
+    }
 }
 
 static void dt_mainHandleCycleMesh(void *ctx) {
     (void)ctx;
-    @autoreleasepool { dt_handleCycleMeshRequest(); }
+    @autoreleasepool {
+        if (!gSpringBoardReady) return;
+        dt_handleCycleMeshRequest();
+    }
 }
 
 static void dt_mainUpdateState(void *ctx) {
     (void)ctx;
-    @autoreleasepool { dt_updateStateAndOverlay(); }
+    @autoreleasepool {
+        if (!gSpringBoardReady) return;
+        dt_updateStateAndOverlay();
+    }
 }
 
 static void dt_mainLayoutFrames(void *ctx) {
     (void)ctx;
-    @autoreleasepool { dt_layoutOverlayFrames(YES); }
+    @autoreleasepool {
+        if (gOverlayWindow && !gOverlayWindow.hidden) {
+            dt_layoutOverlayFrames(NO);
+        }
+    }
 }
 
 static void dt_mainSignificantTimeChanged(void *ctx) {
     (void)ctx;
     @autoreleasepool {
+        if (!gSpringBoardReady) return;
         if (gScheduleTimer) {
             dispatch_source_cancel(gScheduleTimer);
             gScheduleTimer = nil;
@@ -1483,7 +1556,9 @@ static void dt_mainWakeBrightnessRecheck(void *ctx) {
 static void dt_mainScreenBlankedChanged(void *ctx) {
     (void)ctx;
     @autoreleasepool {
+        BOOL prevBlanked = gScreenBlanked;
         dt_readScreenBlankedState();
+        if (!gSpringBoardReady || gScreenBlanked == prevBlanked) return;
         if (gScreenBlanked) {
             gWakeRecheckGen++;
             dt_updateTimers();
@@ -1617,8 +1692,11 @@ static void dt_mainFinishLaunching(void *ctx) {
         gSpringBoardReady = YES;
         dt_setupCallMonitoring();
         dt_readScreenBlankedState();
+        BOOL wasActive = gIsActive;
         dt_reloadPreferences();
-        dt_publishActiveState(gIsActive);
+        if (gIsActive == wasActive) {
+            dt_publishActiveState(gIsActive);
+        }
 
         CFNotificationCenterRef local = CFNotificationCenterGetLocalCenter();
         CFNotificationCenterAddObserver(
@@ -1650,6 +1728,14 @@ static void dt_mainFinishLaunching(void *ctx) {
             NULL,
             dt_significantTimeChangedCallback,
             (__bridge CFStringRef)UIApplicationSignificantTimeChangeNotification,
+            NULL,
+            CFNotificationSuspensionBehaviorCoalesce
+        );
+        CFNotificationCenterAddObserver(
+            local,
+            NULL,
+            dt_significantTimeChangedCallback,
+            (__bridge CFStringRef)NSSystemTimeZoneDidChangeNotification,
             NULL,
             CFNotificationSuspensionBehaviorCoalesce
         );
@@ -1685,19 +1771,29 @@ static void dt_didFinishLaunching(CFNotificationCenterRef center, void *observer
 #pragma mark - Night Shift change detection
 
 static void dt_mainNightShiftChanged(void *ctx) {
-    (void)ctx;
+    uint64_t gen = (uint64_t)(uintptr_t)ctx;
     @autoreleasepool {
+        if (gen != gNightShiftRecheckGen) return;
         if (gAutoNightShift && gSpringBoardReady) dt_updateStateAndOverlay();
     }
 }
 
-// CoreBrightness applies changes asynchronously, so re-check shortly after and once more later
+static void dt_mainArmNightShiftRecheck(void *ctx) {
+    (void)ctx;
+    @autoreleasepool {
+        if (!gAutoNightShift || !gSpringBoardReady) return;
+        gNightShiftRecheckGen++;
+        uint64_t gen = gNightShiftRecheckGen;
+        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                         dispatch_get_main_queue(), (void *)(uintptr_t)gen, dt_mainNightShiftChanged);
+        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                         dispatch_get_main_queue(), (void *)(uintptr_t)gen, dt_mainNightShiftChanged);
+    }
+}
+
+// CoreBrightness applies changes asynchronously; coalesce burst setter calls on the main queue
 static void dt_scheduleNightShiftRecheck(void) {
-    if (!gAutoNightShift) return;
-    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
-                     dispatch_get_main_queue(), NULL, dt_mainNightShiftChanged);
-    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                     dispatch_get_main_queue(), NULL, dt_mainNightShiftChanged);
+    dispatch_async_f(dispatch_get_main_queue(), NULL, dt_mainArmNightShiftRecheck);
 }
 
 %group DTNightShift

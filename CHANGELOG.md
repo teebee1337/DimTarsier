@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.4.0 - 2026-12-19 18:08
+
+- Packaging: added rootful (`iphoneos-arm`) build support alongside rootless (`iphoneos-arm64`) by switching `THEOS_PACKAGE_SCHEME` to `?=` across the tweak and subproject Makefiles and adding `/Library/...` bundle path fallbacks in Settings and Control Center.
+- Docs: updated `README.md` and `control` description to cover both rootless and rootful builds.
+
+## 1.3.15 - 2026-12-19 18:05
+
+- Tweak: switched shake-to-disable to `CMDeviceMotion.userAcceleration` at 25 Hz (with accelerometer fallback) so upright vertical shakes trigger symmetrically like sideways shakes, reset `gBlueLightClient` when `getBlueLightStatus:` fails so "Follow Night Shift" recovers after a CoreBrightness restart, rounded the oversized overlay square to an even dimension so `gMeshView` stays integer-aligned on all screen sizes, and synced window/context secure flags with `Clean Screenshots` so toggling it off includes the overlay in screenshots.
+- Settings: removed the hardcoded version string fallback in favor of the bundle `Info.plist`, and switched schedule time formatting to a DST-safe wall-clock formatter with `NSCalendarMatchNextTime` for the picker date.
+- Build & docs: stamped `CFBundleShortVersionString` and `CFBundleVersion` in both staged bundles from `control` during `after-stage::`, clarified the README mesh pattern count (12 meshes plus No Mesh), and removed external URLs and package IDs from the README prose.
+
+## 1.3.14 - 2026-12-18 06:26
+
+- Tweak: guarded Darwin notification and state callbacks until SpringBoard finishes launching so early-boot events cannot overwrite preferences or start timers prematurely, switched schedule evaluation to `autoupdatingCurrentCalendar`, and observed `NSSystemTimeZoneDidChangeNotification` so traveling across timezones updates the night schedule immediately.
+- Settings: switched schedule formatting and time pickers to `autoupdatingCurrentCalendar` and live local timezone, guarded Section 3 sliders per-control with `sl.tracking` so holding a finger still never snaps back and unrelated slider touches never block Color Filter syncing, hardened App Rules against malformed plist values, and set `UIViewAutoresizingFlexibleWidth` on the App Rules search bar.
+
+## 1.3.13 - 2026-12-18 06:21
+
+- Tweak: skipped recalculating the next schedule boundary via `NSCalendar` on every timer update while the schedule timer is already armed for the same hours, and avoided a duplicate `stateChanged` broadcast on SpringBoard launch.
+- Settings: propagated disabled state to inner `UIControl` subviews so VoiceOver announces disabled sliders/segments as dimmed and cannot modify them, cancelled pending slider flushes on Reset to Defaults, skipped redundant saves when re-tapping the active Mesh Pattern, and kept the Scheduled range subtitle synced with 12h/24h locale changes.
+
+## 1.3.12 - 2026-12-18 06:18
+
+- Tweak: added a 0.5s safety margin to schedule boundary timers against clock skew, cleared `CABackdropLayer` filters on overlay hide and skipped fade-out timers while the display is blanked, skipped redundant orientation relayouts when hidden or bounds are unchanged, and ignored pre-ready or duplicate `hasBlankedScreen` notifications.
+- Control Center: moved `gCachedActive` refresh onto the main thread in `dtcc_stateChangedCallback` to eliminate a Darwin callback data race, and added a touch-end handler to flush pending vertical slider changes immediately on release.
+- Settings: kept configured App Rules for uninstalled or offloaded apps visible so every counted rule can be managed, skipped queued App Rules icon decodes after navigating away, trimmed whitespace in App Rules search, and ensured deferred section-footer resizes complete after VoiceOver slider adjustments.
+
+## 1.3.11 - 2026-12-18 06:12
+
+- Tweak: coalesced burst `CBBlueLightClient` Night Shift rechecks with a main-queue generation guard, sanitized `tintMode`/`pixelShiftInterval` and `tintIntensity` with `isfinite()`, skipped unused fade transitions when switching to `0% No Mesh`, and folded Reduce Motion show transitions into a single `CATransaction`.
+- Control Center: consolidated redundant `CFPreferencesAppSynchronize` calls in Color Filter and Pixel Mesh button taps and relaxed the expanded slider minimum height/width so landscape layouts do not clip button captions.
+- Settings: serialized App Rules icon loading onto a dedicated background queue to prevent thread/XPC bursts while scrolling, flushed Extra Dimming before auto-enabling and deferred section-footer height animations until slider touch-up so rows do not jump mid-drag, reset armed Reset to Defaults confirmations on `viewWillDisappear:`, sanitized `tintMode`/`pixelShiftInterval` on load, and removed duplicate VoiceOver stops on slider, segment and time-picker caption labels.
+
 ## 1.3.10 - 2026-12-18 05:55
 
 - Guarded wake-up Auto Brightness against transient `0.0` backlight readings right after screen wake with a short post-wake recheck, preventing daylight flashes.

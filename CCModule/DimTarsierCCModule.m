@@ -50,6 +50,9 @@ static NSBundle *dtcc_moduleBundle(void) {
         if (!bundle) {
             bundle = [NSBundle bundleWithPath:dt_str("/var/jb/Library/ControlCenter/Bundles/DimTarsierCCModule.bundle")];
         }
+        if (!bundle) {
+            bundle = [NSBundle bundleWithPath:dt_str("/Library/ControlCenter/Bundles/DimTarsierCCModule.bundle")];
+        }
     }
     return bundle;
 }
@@ -154,41 +157,6 @@ static BOOL dtcc_readActiveState(void) {
     return gCachedActive;
 }
 
-static NSInteger dtcc_readTintMode(void) {
-    NSInteger val = DTTintModeOff;
-    CFStringRef domain = CFStringCreateWithCString(kCFAllocatorDefault, kDTPrefsDomainC, kCFStringEncodingUTF8);
-    if (domain) {
-        CFPreferencesAppSynchronize(domain);
-        val = dt_readInt(domain, kDTKeyTintMode, DTTintModeOff);
-        CFRelease(domain);
-    }
-    if (val < DTTintModeOff || val > DTTintModeRed) val = DTTintModeOff;
-    return val;
-}
-
-static NSInteger dtcc_readMeshPattern(void) {
-    NSInteger val = DTMeshPatternCheckerboard50;
-    CFStringRef domain = CFStringCreateWithCString(kCFAllocatorDefault, kDTPrefsDomainC, kCFStringEncodingUTF8);
-    if (domain) {
-        CFPreferencesAppSynchronize(domain);
-        val = dt_readInt(domain, kDTKeyMeshPattern, DTMeshPatternCheckerboard50);
-        CFRelease(domain);
-    }
-    if (!dt_isValidMeshPattern(val)) val = DTMeshPatternCheckerboard50;
-    return val;
-}
-
-static NSInteger dtcc_readCCMeshCycleMask(void) {
-    NSInteger mask = dt_defaultCCMeshCycleMask();
-    CFStringRef domain = CFStringCreateWithCString(kCFAllocatorDefault, kDTPrefsDomainC, kCFStringEncodingUTF8);
-    if (domain) {
-        CFPreferencesAppSynchronize(domain);
-        mask = dt_readInt(domain, kDTKeyCCMeshCycleMask, mask);
-        CFRelease(domain);
-    }
-    return dt_sanitizeCCMeshCycleMask(mask);
-}
-
 static const char *dtcc_meshShortLabel(NSInteger pattern) {
     return dt_meshPatternCompactLabel(pattern);
 }
@@ -225,6 +193,24 @@ static NSString *dtcc_dimReadoutText(double dimAmount) {
     int pct = (int)llround(dimAmount * 100.0);
     if (pct <= 0) return dt_str("Dim Off");
     return [NSString stringWithFormat:dt_str("Dim %d%%"), pct];
+}
+
+static void dtcc_applyTintButtonUI(UIViewController *vc, NSInteger tint) {
+    UIButton *tintBtn = objc_getAssociatedObject(vc, &kTintBtnKey);
+    UILabel *tintLbl = objc_getAssociatedObject(vc, &kTintLblKey);
+    NSString *tintText = dt_str(dtcc_tintShortLabel(tint));
+    dtcc_styleQuickButton(tintBtn, (tint != DTTintModeOff), dtcc_tintAccentColor(tint));
+    if (tintLbl) tintLbl.text = tintText;
+    if (tintBtn) tintBtn.accessibilityValue = tintText;
+}
+
+static void dtcc_applyMeshButtonUI(UIViewController *vc, NSInteger mesh) {
+    UIButton *meshBtn = objc_getAssociatedObject(vc, &kMeshBtnKey);
+    UILabel *meshLbl = objc_getAssociatedObject(vc, &kMeshLblKey);
+    NSString *meshText = dt_str(dtcc_meshShortLabel(mesh));
+    dtcc_styleQuickButton(meshBtn, (mesh != DTMeshPatternNone), dtcc_accentColor());
+    if (meshLbl) meshLbl.text = meshText;
+    if (meshBtn) meshBtn.accessibilityValue = meshText;
 }
 
 static void dtcc_syncSelectedState(UIViewController *vc) {
@@ -281,24 +267,14 @@ static void dtcc_syncVCState(UIViewController *vc) {
         slider.accessibilityValue = dimText;
     }
 
-    UIButton *tintBtn = objc_getAssociatedObject(vc, &kTintBtnKey);
-    UILabel *tintLbl = objc_getAssociatedObject(vc, &kTintLblKey);
-    NSString *tintText = dt_str(dtcc_tintShortLabel(tint));
-    dtcc_styleQuickButton(tintBtn, (tint != DTTintModeOff), dtcc_tintAccentColor(tint));
-    if (tintLbl) tintLbl.text = tintText;
-    if (tintBtn) tintBtn.accessibilityValue = tintText;
-
-    UIButton *meshBtn = objc_getAssociatedObject(vc, &kMeshBtnKey);
-    UILabel *meshLbl = objc_getAssociatedObject(vc, &kMeshLblKey);
-    NSString *meshText = dt_str(dtcc_meshShortLabel(mesh));
-    dtcc_styleQuickButton(meshBtn, (mesh != DTMeshPatternNone), dtcc_accentColor());
-    if (meshLbl) meshLbl.text = meshText;
-    if (meshBtn) meshBtn.accessibilityValue = meshText;
+    dtcc_applyTintButtonUI(vc, tint);
+    dtcc_applyMeshButtonUI(vc, mesh);
 }
 
 static void dtcc_refreshOnMain(void *ctx) {
     (void)ctx;
     @autoreleasepool {
+        (void)dtcc_readActiveState();
         UIViewController *vc = gActiveCCViewController;
         if (vc) {
             dtcc_syncVCState(vc);
@@ -323,13 +299,6 @@ static void dtcc_stateChangedCallback(CFNotificationCenterRef center,
                                       const void *object,
                                       CFDictionaryRef userInfo) {
     (void)center; (void)observer; (void)name; (void)object; (void)userInfo;
-    if (gStateToken >= 0) {
-        uint64_t state = 0;
-        if (notify_get_state(gStateToken, &state) == NOTIFY_STATUS_OK) {
-            gCachedActive = (state != 0);
-            gStateInitialized = YES;
-        }
-    }
     dispatch_async_f(dispatch_get_main_queue(), NULL, dtcc_refreshOnMain);
 }
 
@@ -458,6 +427,9 @@ static void dtvc_viewDidLoad(UIViewController *self, SEL _cmd) {
 
             slider.accessibilityLabel = dt_str("Extra Dimming");
             [slider addTarget:self action:sel_registerName("dtSliderValueChanged:") forControlEvents:UIControlEventValueChanged];
+            [slider addTarget:self
+                       action:sel_registerName("dtSliderTouchEnded:")
+             forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
             [sliderContainer addSubview:slider];
             objc_setAssociatedObject(self, &kSliderKey, slider, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
@@ -573,7 +545,7 @@ static void dtvc_viewWillLayoutSubviews(UIViewController *self, SEL _cmd) {
     UIControl *slider = objc_getAssociatedObject(self, &kSliderKey);
     UIView *tintCol = objc_getAssociatedObject(self, &kTintColKey);
 
-    CGFloat sliderW = MIN(128.0, b.size.width - 24.0);
+    CGFloat sliderW = MAX(64.0, MIN(128.0, b.size.width - 24.0));
     CGFloat colH = 76.0;
     CGFloat topPad = 12.0;
     CGFloat lblH = 18.0;
@@ -581,7 +553,7 @@ static void dtvc_viewWillLayoutSubviews(UIViewController *self, SEL _cmd) {
     CGFloat gap = 14.0;
     CGFloat bottomPad = 14.0;
     CGFloat sliderTop = topPad + lblH + lblGap;
-    CGFloat sliderH = MAX(150.0, b.size.height - sliderTop - gap - colH - bottomPad);
+    CGFloat sliderH = MAX(96.0, b.size.height - sliderTop - gap - colH - bottomPad);
 
     if (dimLbl) {
         dimLbl.frame = CGRectMake(12.0, topPad, b.size.width - 24.0, lblH);
@@ -728,15 +700,26 @@ static void dtvc_sliderValueChanged(UIViewController *self, SEL _cmd, UIControl 
     }
 }
 
+static void dtvc_sliderTouchEnded(UIViewController *self, SEL _cmd, UIControl *slider) {
+    (void)self; (void)_cmd; (void)slider;
+    if (gCCSliderFlushPending) {
+        gCCSliderFlushGen++;
+        dtcc_flushSliderDim((void *)(uintptr_t)gCCSliderFlushGen);
+    }
+}
+
 static void dtvc_tintBtnTapped(UIViewController *self, SEL _cmd, UIButton *sender) {
     (void)_cmd; (void)sender;
     dtcc_lightHaptic();
-    NSInteger cur = dtcc_readTintMode();
-    NSInteger nextTint = (cur + 1) % 4;
-    BOOL autoEnable = (nextTint != DTTintModeOff && !dtcc_readActiveState());
 
+    NSInteger cur = DTTintModeOff;
+    NSInteger nextTint = DTTintModeWarm;
     CFStringRef domain = CFStringCreateWithCString(kCFAllocatorDefault, kDTPrefsDomainC, kCFStringEncodingUTF8);
     if (domain) {
+        CFPreferencesAppSynchronize(domain);
+        cur = dt_readInt(domain, kDTKeyTintMode, DTTintModeOff);
+        if (cur < DTTintModeOff || cur > DTTintModeRed) cur = DTTintModeOff;
+        nextTint = (cur + 1) % 4;
         dt_writeInt(domain, kDTKeyTintMode, nextTint);
         if (nextTint != DTTintModeOff) {
             double intensity = dt_readDouble(domain, kDTKeyTintIntensity, 0.50);
@@ -747,35 +730,50 @@ static void dtvc_tintBtnTapped(UIViewController *self, SEL _cmd, UIButton *sende
         CFPreferencesAppSynchronize(domain);
         CFRelease(domain);
     }
+
+    BOOL autoEnable = (nextTint != DTTintModeOff && !dtcc_readActiveState());
     notify_post(kDTNotifyPrefsChanged);
     if (autoEnable) {
         dtcc_requestActive(YES);
     }
-    dtcc_syncVCState(self);
+    dtcc_syncSelectedState(self);
+    dtcc_applyTintButtonUI(self, nextTint);
 }
 
 static void dtvc_meshBtnTapped(UIViewController *self, SEL _cmd, UIButton *sender) {
     (void)_cmd; (void)sender;
     dtcc_lightHaptic();
-    NSInteger cur = dtcc_readMeshPattern();
-    NSInteger mask = dtcc_readCCMeshCycleMask();
-    NSInteger next = dt_nextCCMeshPattern(cur, mask);
-    BOOL autoEnable = (next != DTMeshPatternNone && !dtcc_readActiveState());
-    if (next == cur && !autoEnable) return;
 
-    if (next != cur) {
-        CFStringRef domain = CFStringCreateWithCString(kCFAllocatorDefault, kDTPrefsDomainC, kCFStringEncodingUTF8);
-        if (domain) {
+    NSInteger cur = DTMeshPatternCheckerboard50;
+    NSInteger mask = dt_defaultCCMeshCycleMask();
+    NSInteger next = cur;
+    BOOL changed = NO;
+    CFStringRef domain = CFStringCreateWithCString(kCFAllocatorDefault, kDTPrefsDomainC, kCFStringEncodingUTF8);
+    if (domain) {
+        CFPreferencesAppSynchronize(domain);
+        cur = dt_readInt(domain, kDTKeyMeshPattern, DTMeshPatternCheckerboard50);
+        if (!dt_isValidMeshPattern(cur)) cur = DTMeshPatternCheckerboard50;
+        mask = dt_sanitizeCCMeshCycleMask(dt_readInt(domain, kDTKeyCCMeshCycleMask, mask));
+        next = dt_nextCCMeshPattern(cur, mask);
+        if (next != cur) {
+            changed = YES;
             dt_writeInt(domain, kDTKeyMeshPattern, next);
             CFPreferencesAppSynchronize(domain);
-            CFRelease(domain);
         }
+        CFRelease(domain);
+    }
+
+    BOOL autoEnable = (next != DTMeshPatternNone && !dtcc_readActiveState());
+    if (!changed && !autoEnable) return;
+
+    if (changed) {
         notify_post(kDTNotifyPrefsChanged);
     }
     if (autoEnable) {
         dtcc_requestActive(YES);
     }
-    dtcc_syncVCState(self);
+    dtcc_syncSelectedState(self);
+    dtcc_applyMeshButtonUI(self, next);
 }
 
 static BOOL dtvc_canShowWhileLocked(id self, SEL _cmd) {
@@ -870,6 +868,7 @@ static void initDimTarsierCCModule(void) {
             class_addMethod(vcCls, sel_registerName("willTransitionToExpandedContentMode:"), (IMP)dtvc_willTransitionToExpanded, "v@:B");
             class_addMethod(vcCls, sel_registerName("buttonTapped:forEvent:"), (IMP)dtvc_buttonTapped, "v@:@@");
             class_addMethod(vcCls, sel_registerName("dtSliderValueChanged:"), (IMP)dtvc_sliderValueChanged, "v@:@");
+            class_addMethod(vcCls, sel_registerName("dtSliderTouchEnded:"), (IMP)dtvc_sliderTouchEnded, "v@:@");
             class_addMethod(vcCls, sel_registerName("dtTintBtnTapped:"), (IMP)dtvc_tintBtnTapped, "v@:@");
             class_addMethod(vcCls, sel_registerName("dtMeshBtnTapped:"), (IMP)dtvc_meshBtnTapped, "v@:@");
             class_addMethod(vcCls, sel_registerName("_canShowWhileLocked"), (IMP)dtvc_canShowWhileLocked, "B@:");

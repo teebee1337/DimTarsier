@@ -1,8 +1,8 @@
 # DimTarsier
 
-Rootless iOS tweak that dims the screen by switching real OLED pixels completely off. DimTarsier tiles pure `#000000` pixels at 1:1 native physical resolution (`UIScreen.nativeScale`) with nearest-neighbor sampling, so brightness drops without shifting colors or adding haze to pure black. Layer optional alpha dimming and a warm tint underneath if you want more, or let it follow brightness, Reduce White Point, Night Shift or your night schedule on its own.
+iOS tweak that dims the screen by switching real OLED pixels completely off. DimTarsier tiles pure `#000000` pixels at 1:1 native physical resolution (`UIScreen.nativeScale`) with nearest-neighbor sampling, so brightness drops without shifting colors or adding haze to pure black. Layer optional alpha dimming and a warm tint underneath if you want more, or let it follow brightness, Reduce White Point, Night Shift or your night schedule on its own.
 
-Works on rootless jailbreaks with ElleKit (tested on iPhone 13 Pro, iOS 15.1.1, Dopamine) on iOS 15.0+ (`arm64` and `arm64e`), and needs `preferenceloader` and `com.opa334.ccsupport` for the Settings page and Control Center toggle.
+Supports both rootless (`iphoneos-arm64`, ElleKit, tested on iPhone 13 Pro, iOS 15.1.1, Dopamine) and rootful (`iphoneos-arm`, build-tested) jailbreaks on iOS 15.0+ (`arm64` and `arm64e`), and needs PreferenceLoader and CC Support for the Settings page and Control Center toggle.
 
 <p align="center">
   <a href="https://buymeacoffee.com/turkbro" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="41"></a>
@@ -10,9 +10,9 @@ Works on rootless jailbreaks with ElleKit (tested on iPhone 13 Pro, iOS 15.1.1, 
 
 ## What you get
 
-Grab the prebuilt `.deb` from the [Releases](https://github.com/teebee1337/DimTarsier/releases) page, install it with Sileo, Zebra or `dpkg -i`, then respring (`sbreload`) and add the toggle in **Settings > Control Center > DimTarsier**. Everything applies live, no respring needed for changes.
+Grab the rootless (`iphoneos-arm64`) or rootful (`iphoneos-arm`) `.deb` from the [Releases](https://github.com/teebee1337/DimTarsier/releases) page, install it with Sileo, Zebra or `dpkg -i`, then respring (`sbreload`) and add the toggle in **Settings > Control Center > DimTarsier**. Everything applies live, no respring needed for changes.
 
-- **13 OLED pixel mesh patterns**, from the 12.5% Staggered Dots up to 88% Pitch Night (plus Horizontal and Vertical Scanlines, or No Mesh if you only want dimming and tint). The 50% 2x2 Block Mesh reduces PenTile color fringing, and 25% Fine Mesh or 33% Diagonal Mesh usually read cleanest for small text.
+- **12 OLED pixel mesh patterns**, from the 12.5% Staggered Dots up to 88% Pitch Night (plus Horizontal and Vertical Scanlines, or No Mesh if you only want dimming and tint). The 50% 2x2 Block Mesh reduces PenTile color fringing, and 25% Fine Mesh or 33% Diagonal Mesh usually read cleanest for small text.
 - **Pixel shifting for OLED care:** the mesh steps by 1 physical pixel every 15, 30, 60 or 120 seconds so the same subpixels do not stay lit continuously.
 - **Extra dimming and night tint:** a translucent black dim (0% to 85%) layered over Warm, Amber or Deep Red color filters (0% to 100%). The tint is a hardware `CABackdropLayer` RGB `colorMatrix` filter beneath the dim layer, so pure black stays fully off with no haze.
 - **Control Center toggle and long-press menu:** tap to toggle, or press and hold for a vertical Extra Dimming slider with Color Filter and customizable Mesh cycle buttons underneath (**Settings > DimTarsier > CC Cycle Patterns**). It syncs live with Settings and auto-triggers.
@@ -23,7 +23,7 @@ Grab the prebuilt `.deb` from the [Releases](https://github.com/teebee1337/DimTa
 
 ## Automation
 
-Shortcuts helpers (such as Powercuts), scripts and other tweaks can post Darwin notifications to control DimTarsier:
+Shortcuts helpers, scripts and other tweaks can post Darwin notifications to control DimTarsier:
 
 | Notification | Effect |
 | --- | --- |
@@ -48,19 +48,14 @@ notifyutil -g com.tb.dimtarsier/stateChanged
 
 ## Building
 
-Requires [Theos](https://theos.dev/) with an iOS 15+ SDK and no spaces in the build path. The tweak, Settings bundle (`Preferences/`) and Control Center module (`CCModule/`) build as Theos subprojects:
+Requires Theos with an iOS 15+ SDK and no spaces in the build path. The tweak, Settings bundle (`Preferences/`) and Control Center module (`CCModule/`) build as Theos subprojects:
 
 ```bash
+# Rootless (default)
 make clean
 make package FINALPACKAGE=1
+
+# Rootful
+make clean
+THEOS_PACKAGE_SCHEME= make package FINALPACKAGE=1
 ```
-
-## Donations
-
-If DimTarsier makes late-night reading easier and you'd like to help keep it maintained:
-
-<a href="https://buymeacoffee.com/turkbro" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="41"></a>
-
-## License
-
-MIT. See [LICENSE](LICENSE).

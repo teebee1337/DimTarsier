@@ -47,6 +47,9 @@ static DTPrefsModel gModel;
 static BOOL gPrefsFlushPending = NO;
 static uint64_t gPrefsFlushGen = 0;
 static CFAbsoluteTime gLastSliderTouchTime = 0.0;
+static NSInteger gLastSliderTag = 0;
+static BOOL gDeferredFooterResize = NO;
+static dispatch_queue_t gAppIconQueue = nil;
 static Class gAppRulesVCClass = Nil;
 static Class gMeshPickerVCClass = Nil;
 static Class gCCPatternsVCClass = Nil;
@@ -67,6 +70,9 @@ static NSBundle *dt_prefsBundle(void) {
         }
         if (!bundle) {
             bundle = [NSBundle bundleWithPath:dt_str("/var/jb/Library/PreferenceBundles/DimTarsierPrefs.bundle")];
+        }
+        if (!bundle) {
+            bundle = [NSBundle bundleWithPath:dt_str("/Library/PreferenceBundles/DimTarsierPrefs.bundle")];
         }
     }
     return bundle;
@@ -200,11 +206,16 @@ static const char *dt_patternDetail(NSInteger pattern) {
 }
 
 static NSDate *dt_dateFromMinutes(NSInteger totalMinutes) {
-    NSCalendar *cal = [NSCalendar currentCalendar];
-    NSDateComponents *comps = [cal components:(NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay) fromDate:[NSDate date]];
-    comps.hour = (totalMinutes / 60) % 24;
-    comps.minute = totalMinutes % 60;
-    return [cal dateFromComponents:comps] ?: [NSDate date];
+    NSCalendar *cal = [NSCalendar autoupdatingCurrentCalendar];
+    NSInteger h = (totalMinutes / 60) % 24;
+    NSInteger m = totalMinutes % 60;
+    NSDate *now = [NSDate date];
+    NSDate *d = [cal dateBySettingHour:h minute:m second:0 ofDate:now options:NSCalendarMatchNextTime];
+    if (d) return d;
+    NSDateComponents *comps = [cal components:(NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay) fromDate:now];
+    comps.hour = h;
+    comps.minute = m;
+    return [cal dateFromComponents:comps] ?: now;
 }
 
 static NSString *dt_formatMinutes(NSInteger totalMinutes) {
@@ -212,19 +223,22 @@ static NSString *dt_formatMinutes(NSInteger totalMinutes) {
     if (!fmt) {
         fmt = [[NSDateFormatter alloc] init];
         fmt.locale = [NSLocale autoupdatingCurrentLocale];
+        fmt.calendar = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian];
+        fmt.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];
         fmt.dateStyle = NSDateFormatterNoStyle;
         fmt.timeStyle = NSDateFormatterShortStyle;
     }
-    NSString *s = [fmt stringFromDate:dt_dateFromMinutes(totalMinutes)];
-    if (s.length > 0) return s;
     NSInteger h = (totalMinutes / 60) % 24;
     NSInteger m = totalMinutes % 60;
+    NSDate *wallDate = [NSDate dateWithTimeIntervalSince1970:(double)(h * 3600 + m * 60)];
+    NSString *s = [fmt stringFromDate:wallDate];
+    if (s.length > 0) return s;
     return [NSString stringWithFormat:dt_str("%02ld:%02ld"), (long)h, (long)m];
 }
 
 static NSInteger dt_minutesFromDate(NSDate *date) {
     if (!date) return 0;
-    NSCalendar *cal = [NSCalendar currentCalendar];
+    NSCalendar *cal = [NSCalendar autoupdatingCurrentCalendar];
     NSDateComponents *comps = [cal components:(NSCalendarUnitHour | NSCalendarUnitMinute) fromDate:date];
     return comps.hour * 60 + comps.minute;
 }
@@ -261,7 +275,18 @@ static NSDictionary *dt_readAppRules(CFStringRef domain) {
         CFRelease(val);
         return nil;
     }
-    return (__bridge_transfer NSDictionary *)val;
+    NSDictionary *raw = (__bridge_transfer NSDictionary *)val;
+    NSMutableDictionary *clean = [NSMutableDictionary dictionaryWithCapacity:raw.count];
+    for (id k in raw) {
+        if (![k isKindOfClass:[NSString class]] || [(NSString *)k length] == 0) continue;
+        id v = raw[k];
+        if (![v isKindOfClass:[NSNumber class]]) continue;
+        NSInteger r = [(NSNumber *)v integerValue];
+        if (r == DTAppRuleOff || r == DTAppRuleOn) {
+            clean[k] = @(r);
+        }
+    }
+    return clean;
 }
 
 static void dt_loadPrefsModel(void) {
@@ -287,6 +312,9 @@ static void dt_loadPrefsModel(void) {
     gModel.disableDuringCalls    = dt_readBool(domain, kDTKeyDisableDuringCalls, YES);
     gModel.autoNightShift        = dt_readBool(domain, kDTKeyAutoNightShift, NO);
     if (!dt_isValidMeshPattern(gModel.meshPattern)) gModel.meshPattern = DTMeshPatternCheckerboard50;
+    if (gModel.pixelShiftInterval < 10) gModel.pixelShiftInterval = 15;
+    if (gModel.pixelShiftInterval > 300) gModel.pixelShiftInterval = 300;
+    if (gModel.tintMode < DTTintModeOff || gModel.tintMode > DTTintModeRed) gModel.tintMode = DTTintModeOff;
     if (!isfinite(gModel.extraDimAmount) || gModel.extraDimAmount < 0.0) gModel.extraDimAmount = 0.0;
     if (gModel.extraDimAmount > 0.85) gModel.extraDimAmount = 0.85;
     if (!isfinite(gModel.tintIntensity) || gModel.tintIntensity < 0.0) gModel.tintIntensity = 0.50;
@@ -353,6 +381,9 @@ static void dt_saveDoubleKey(const char *key, double value) {
 
 // Full write, used only by Reset to Defaults
 static void dt_savePrefsModel(void) {
+    gPrefsFlushPending = NO;
+    gPrefsFlushGen++;
+    gDeferredFooterResize = NO;
     CFStringRef domain = CFStringCreateWithCString(kCFAllocatorDefault, kDTPrefsDomainC, kCFStringEncodingUTF8);
     if (!domain) return;
 
@@ -498,49 +529,60 @@ static void dt_syncVisibleCellsInPlace(UIViewController *vc) {
         dt_applyCellEnabledState(shiftCell, gModel.pixelShiftEnabled && gModel.meshPattern != DTMeshPatternNone);
     }
 
-    // Sec 3: Extra Dimming & Color Filter (skip slider while dragging in Settings)
-    if (CFAbsoluteTimeGetCurrent() - gLastSliderTouchTime > 0.4) {
-        UITableViewCell *dimCell = [tv cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:3]];
-        if (dimCell) {
+    // Sec 3: Extra Dimming & Color Filter (guard each slider individually against active drags)
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    UITableViewCell *dimCell = [tv cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:3]];
+    if (dimCell) {
+        UISlider *sl = nil;
+        for (UIView *sub in dimCell.contentView.subviews) {
+            if ([sub isKindOfClass:[UISlider class]]) {
+                sl = (UISlider *)sub;
+                break;
+            }
+        }
+        BOOL dimBusy = (sl && (sl.tracking || (gLastSliderTag == sl.tag && now - gLastSliderTouchTime <= 0.4)));
+        if (!dimBusy) {
             UILabel *vLbl = [dimCell.contentView viewWithTag:901];
             NSString *pct = [NSString stringWithFormat:dt_str("%d%%"), (int)llround(gModel.extraDimAmount * 100.0)];
             if (vLbl) vLbl.text = pct;
-            for (UIView *sub in dimCell.contentView.subviews) {
-                if ([sub isKindOfClass:[UISlider class]]) {
-                    UISlider *sl = (UISlider *)sub;
-                    sl.value = (float)gModel.extraDimAmount;
-                    sl.accessibilityValue = pct;
-                    break;
-                }
+            if (sl) {
+                sl.value = (float)gModel.extraDimAmount;
+                sl.accessibilityValue = pct;
             }
         }
-        UITableViewCell *tintCell = [tv cellForRowAtIndexPath:[NSIndexPath indexPathForRow:1 inSection:3]];
-        if (tintCell) {
-            NSInteger idx = (gModel.tintMode >= 0 && gModel.tintMode <= 3) ? gModel.tintMode : 0;
-            for (UIView *sub in tintCell.contentView.subviews) {
-                if ([sub isKindOfClass:[UISegmentedControl class]]) {
-                    UISegmentedControl *seg = (UISegmentedControl *)sub;
-                    if (seg.selectedSegmentIndex != idx) seg.selectedSegmentIndex = idx;
-                    dt_applyTintSegmentStyle(seg, idx);
-                    break;
-                }
+    }
+    UITableViewCell *tintCell = [tv cellForRowAtIndexPath:[NSIndexPath indexPathForRow:1 inSection:3]];
+    if (tintCell) {
+        NSInteger idx = (gModel.tintMode >= 0 && gModel.tintMode <= 3) ? gModel.tintMode : 0;
+        for (UIView *sub in tintCell.contentView.subviews) {
+            if ([sub isKindOfClass:[UISegmentedControl class]]) {
+                UISegmentedControl *seg = (UISegmentedControl *)sub;
+                if (seg.selectedSegmentIndex != idx) seg.selectedSegmentIndex = idx;
+                dt_applyTintSegmentStyle(seg, idx);
+                break;
             }
         }
-        UITableViewCell *tintStrCell = [tv cellForRowAtIndexPath:[NSIndexPath indexPathForRow:2 inSection:3]];
-        if (tintStrCell) {
+    }
+    UITableViewCell *tintStrCell = [tv cellForRowAtIndexPath:[NSIndexPath indexPathForRow:2 inSection:3]];
+    if (tintStrCell) {
+        UISlider *sl = nil;
+        for (UIView *sub in tintStrCell.contentView.subviews) {
+            if ([sub isKindOfClass:[UISlider class]]) {
+                sl = (UISlider *)sub;
+                break;
+            }
+        }
+        BOOL tintBusy = (sl && (sl.tracking || (gLastSliderTag == sl.tag && now - gLastSliderTouchTime <= 0.4)));
+        if (!tintBusy) {
             UILabel *vLbl = [tintStrCell.contentView viewWithTag:901];
             NSString *pct = [NSString stringWithFormat:dt_str("%d%%"), (int)llround(gModel.tintIntensity * 100.0)];
             if (vLbl) vLbl.text = pct;
-            for (UIView *sub in tintStrCell.contentView.subviews) {
-                if ([sub isKindOfClass:[UISlider class]]) {
-                    UISlider *sl = (UISlider *)sub;
-                    sl.value = (float)gModel.tintIntensity;
-                    sl.accessibilityValue = pct;
-                    break;
-                }
+            if (sl) {
+                sl.value = (float)gModel.tintIntensity;
+                sl.accessibilityValue = pct;
             }
-            dt_applyCellEnabledState(tintStrCell, gModel.tintMode != DTTintModeOff);
         }
+        dt_applyCellEnabledState(tintStrCell, gModel.tintMode != DTTintModeOff);
     }
 
     // Sec 1 footer: keep live-active hint synced when toggled
@@ -548,14 +590,26 @@ static void dt_syncVisibleCellsInPlace(UIViewController *vc) {
     if (meshFooter) {
         NSString *want = dt_titleForFooter(vc, NULL, tv, 1);
         NSString *have = meshFooter.textLabel.text;
-        if ((want && !have) || (!want && have) || (want && have && ![want isEqualToString:have])) {
+        BOOL textChanged = ((want && !have) || (!want && have) || (want && have && ![want isEqualToString:have]));
+        if (textChanged) {
             meshFooter.textLabel.text = want;
             [meshFooter setNeedsLayout];
-            if (tv.window) {
+        }
+        if ((textChanged || gDeferredFooterResize) && tv.window) {
+            if (CFAbsoluteTimeGetCurrent() - gLastSliderTouchTime <= 0.4) {
+                gDeferredFooterResize = YES;
+            } else {
+                gDeferredFooterResize = NO;
                 [tv beginUpdates];
                 [tv endUpdates];
             }
         }
+    }
+
+    // Sec 5: Scheduled range subtitle (keeps 12h/24h locale formatting in sync)
+    UITableViewCell *schedCell = [tv cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:5]];
+    if (schedCell && schedCell.detailTextLabel) {
+        schedCell.detailTextLabel.text = dt_scheduleDetailText();
     }
 
     // Sec 6: App Rules count
@@ -842,6 +896,7 @@ static void dt_segmentChanged(id self, SEL _cmd, UISegmentedControl *sender) {
 static void dt_sliderChanged(id self, SEL _cmd, UISlider *sender) {
     (void)_cmd;
     gLastSliderTouchTime = CFAbsoluteTimeGetCurrent();
+    gLastSliderTag = sender.tag;
     UITableViewCell *cell = nil;
     UIView *v = sender.superview;
     while (v && ![v isKindOfClass:[UITableViewCell class]]) v = v.superview;
@@ -850,9 +905,17 @@ static void dt_sliderChanged(id self, SEL _cmd, UISlider *sender) {
 
     if (sender.tag == kTagSliderExtraDim) {
         gModel.extraDimAmount = (double)sender.value;
-        dt_saveDoubleKey(kDTKeyExtraDimAmount, gModel.extraDimAmount);
-        if (gModel.extraDimAmount > 0.01) {
+        BOOL willAutoEnable = (gModel.extraDimAmount > 0.01 && !dt_readLiveActive());
+        if (willAutoEnable) {
+            CFStringRef domain = CFStringCreateWithCString(kCFAllocatorDefault, kDTPrefsDomainC, kCFStringEncodingUTF8);
+            if (domain) {
+                dt_writeDouble(domain, kDTKeyExtraDimAmount, gModel.extraDimAmount);
+                CFRelease(domain);
+            }
+            dt_requestPrefsFlush(YES);
             dt_autoEnableFromPrefs(self);
+        } else {
+            dt_saveDoubleKey(kDTKeyExtraDimAmount, gModel.extraDimAmount);
         }
         NSString *pct = [NSString stringWithFormat:dt_str("%d%%"), (int)llround(gModel.extraDimAmount * 100.0)];
         if (valLabel) valLabel.text = pct;
@@ -874,9 +937,18 @@ static void dt_sliderChanged(id self, SEL _cmd, UISlider *sender) {
 }
 
 static void dt_sliderTouchEnded(id self, SEL _cmd, UISlider *sender) {
-    (void)self; (void)_cmd; (void)sender;
+    (void)_cmd;
     gLastSliderTouchTime = CFAbsoluteTimeGetCurrent();
+    gLastSliderTag = sender.tag;
     dt_requestPrefsFlush(YES);
+    if (gDeferredFooterResize) {
+        gDeferredFooterResize = NO;
+        UITableView *tv = objc_getAssociatedObject(self, &kTableViewKey);
+        if (tv.window) {
+            [tv beginUpdates];
+            [tv endUpdates];
+        }
+    }
 }
 
 static void dt_datePickerChanged(id self, SEL _cmd, UIDatePicker *sender) {
@@ -976,8 +1048,10 @@ static NSString *dt_titleForFooter(id self, SEL _cmd, UITableView *tv, NSInteger
             return dt_str("Off hides DimTarsier while an app is open. On forces it on. Toggling from Control Center or shaking overrides the rule until you leave the app. Rules pause on the Lock Screen.");
         case kSecReset: {
             NSString *ver = [dt_prefsBundle().infoDictionary objectForKey:dt_str("CFBundleShortVersionString")];
-            if (![ver isKindOfClass:[NSString class]] || ver.length == 0) ver = dt_str("1.3.10");
-            return [NSString stringWithFormat:dt_str("DimTarsier v%@"), ver];
+            if ([ver isKindOfClass:[NSString class]] && ver.length > 0) {
+                return [NSString stringWithFormat:dt_str("DimTarsier v%@"), ver];
+            }
+            return dt_str("DimTarsier");
         }
         default:
             return nil;
@@ -1011,8 +1085,16 @@ static UITableViewCell *dt_makeSwitchCell(id self, UITableView *tv, NSString *ti
 static void dt_applyCellEnabledState(UITableViewCell *cell, BOOL enabled) {
     cell.userInteractionEnabled = enabled;
     cell.contentView.alpha = enabled ? 1.0 : 0.42;
+    for (UIView *sub in cell.contentView.subviews) {
+        if ([sub isKindOfClass:[UIControl class]]) {
+            ((UIControl *)sub).enabled = enabled;
+        }
+    }
     if (cell.accessoryView) {
         cell.accessoryView.alpha = enabled ? 1.0 : 0.42;
+        if ([cell.accessoryView isKindOfClass:[UIControl class]]) {
+            ((UIControl *)cell.accessoryView).enabled = enabled;
+        }
     }
 }
 
@@ -1028,6 +1110,7 @@ static UITableViewCell *dt_makeSliderCell(id self, UITableView *tv, NSString *ti
         tLbl.translatesAutoresizingMaskIntoConstraints = NO;
         tLbl.font = [UIFont systemFontOfSize:16 weight:UIFontWeightRegular];
         tLbl.textColor = [UIColor labelColor];
+        tLbl.isAccessibilityElement = NO;
 
         UILabel *vLbl = [[UILabel alloc] init];
         vLbl.tag = 901;
@@ -1035,6 +1118,7 @@ static UITableViewCell *dt_makeSliderCell(id self, UITableView *tv, NSString *ti
         vLbl.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightMedium];
         vLbl.textColor = [UIColor secondaryLabelColor];
         vLbl.textAlignment = NSTextAlignmentRight;
+        vLbl.isAccessibilityElement = NO;
 
         UISlider *sl = [[UISlider alloc] init];
         sl.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1097,6 +1181,7 @@ static UITableViewCell *dt_makeSegmentCell(id self, UITableView *tv, NSString *t
         tLbl.translatesAutoresizingMaskIntoConstraints = NO;
         tLbl.font = [UIFont systemFontOfSize:15 weight:UIFontWeightRegular];
         tLbl.textColor = [UIColor secondaryLabelColor];
+        tLbl.isAccessibilityElement = NO;
 
         UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:items];
         seg.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1125,6 +1210,7 @@ static UITableViewCell *dt_makeSegmentCell(id self, UITableView *tv, NSString *t
             UISegmentedControl *seg = (UISegmentedControl *)sub;
             seg.tag = tag;
             seg.selectedSegmentIndex = selectedIdx;
+            seg.accessibilityLabel = title;
             break;
         }
     }
@@ -1143,6 +1229,7 @@ static UITableViewCell *dt_makeTimePickerCell(id self, UITableView *tv, NSString
         lbl.translatesAutoresizingMaskIntoConstraints = NO;
         lbl.font = [UIFont systemFontOfSize:17 weight:UIFontWeightRegular];
         lbl.textColor = [UIColor labelColor];
+        lbl.isAccessibilityElement = NO;
 
         UIDatePicker *picker = [[UIDatePicker alloc] init];
         picker.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1172,6 +1259,7 @@ static UITableViewCell *dt_makeTimePickerCell(id self, UITableView *tv, NSString
             UIDatePicker *picker = (UIDatePicker *)sub;
             picker.tag = tag;
             picker.date = dt_dateFromMinutes(minutes);
+            picker.accessibilityLabel = title;
             break;
         }
     }
@@ -1408,6 +1496,12 @@ static void dt_viewWillDisappear(UIViewController *self, SEL _cmd, BOOL animated
     if (gPrefsFlushPending) {
         dt_requestPrefsFlush(YES);
     }
+    if (gResetConfirmState != 0) {
+        gResetConfirmState = 0;
+        gResetGen++;
+        UITableView *tv = objc_getAssociatedObject(self, &kTableViewKey);
+        [tv reloadSections:[NSIndexSet indexSetWithIndex:kSecReset] withRowAnimation:UITableViewRowAnimationNone];
+    }
 }
 
 #pragma mark - Per-App Rules Controller
@@ -1470,6 +1564,18 @@ static NSArray *dt_loadInstalledApps(NSDictionary *rules) {
         [seen addObject:bid];
         [out addObject:@[name, bid]];
     }
+    // Preserve rules for uninstalled or offloaded apps so every configured rule remains visible
+    for (id key in rules) {
+        if (![key isKindOfClass:[NSString class]]) continue;
+        NSString *bid = (NSString *)key;
+        if (bid.length == 0 || [seen containsObject:bid]) continue;
+        id val = rules[bid];
+        if (![val isKindOfClass:[NSNumber class]]) continue;
+        NSInteger r = [(NSNumber *)val integerValue];
+        if (r != DTAppRuleOff && r != DTAppRuleOn) continue;
+        [seen addObject:bid];
+        [out addObject:@[bid, bid]];
+    }
     return [out sortedArrayUsingFunction:dt_appEntryCompare context:(__bridge void *)rules];
 }
 
@@ -1494,11 +1600,16 @@ static void dt_requestIconForBundleID(UIViewController *self, NSString *bid) {
     if (!loading || [loading containsObject:bid]) return;
     [loading addObject:bid];
 
+    if (!gAppIconQueue) {
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+        gAppIconQueue = dispatch_queue_create("com.tb.dimtarsier.appicons", attr);
+    }
     CGFloat scale = [UIScreen mainScreen].scale;
     if (scale < 1.0) scale = 2.0;
     __weak UIViewController *weakSelf = self;
     NSString *bidCopy = [bid copy];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(gAppIconQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (!weakSelf) return;
         UIImage *decoded = nil;
         SEL sel = sel_registerName("_applicationIconImageForBundleIdentifier:format:scale:");
         if ([UIImage respondsToSelector:sel]) {
@@ -1542,13 +1653,14 @@ static void dt_saveAppRules(NSDictionary *rules) {
 
 static void dt_apps_applyFilter(UIViewController *self, NSString *query) {
     NSArray *all = objc_getAssociatedObject(self, &kAppsAllKey);
+    NSString *trimmed = query ? [query stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] : nil;
     NSArray *filtered = all;
-    if (query.length > 0 && all) {
+    if (trimmed.length > 0 && all) {
         NSMutableArray *m = [NSMutableArray array];
         for (NSArray *entry in all) {
             NSString *name = entry[0];
             NSString *bid = entry[1];
-            if ([name localizedCaseInsensitiveContainsString:query] || [bid localizedCaseInsensitiveContainsString:query]) {
+            if ([name localizedCaseInsensitiveContainsString:trimmed] || [bid localizedCaseInsensitiveContainsString:trimmed]) {
                 [m addObject:entry];
             }
         }
@@ -1558,7 +1670,7 @@ static void dt_apps_applyFilter(UIViewController *self, NSString *query) {
     UITableView *tv = objc_getAssociatedObject(self, &kAppsTableKey);
     if (all && filtered.count == 0) {
         UILabel *empty = [[UILabel alloc] init];
-        empty.text = (query.length > 0) ? dt_str("No Matching Apps") : dt_str("No Apps Found");
+        empty.text = (trimmed.length > 0) ? dt_str("No Matching Apps") : dt_str("No Apps Found");
         empty.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
         empty.textColor = [UIColor secondaryLabelColor];
         empty.textAlignment = NSTextAlignmentCenter;
@@ -1635,6 +1747,7 @@ static void dt_apps_viewDidLoad(UIViewController *self, SEL _cmd) {
     tv.backgroundView = spinner;
 
     UISearchBar *search = [[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 56)];
+    search.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     search.searchBarStyle = UISearchBarStyleMinimal;
     search.placeholder = dt_str("Search Apps");
     search.delegate = (id<UISearchBarDelegate>)self;
@@ -1703,7 +1816,8 @@ static UITableViewCell *dt_apps_cellForRow(UIViewController *self, SEL _cmd, UIT
     NSString *name = entry[0];
     NSString *bid = entry[1];
     NSDictionary *rules = objc_getAssociatedObject(self, &kAppsRulesKey);
-    NSInteger rule = [rules[bid] integerValue];
+    id rawRule = bid ? rules[bid] : nil;
+    NSInteger rule = [rawRule isKindOfClass:[NSNumber class]] ? [(NSNumber *)rawRule integerValue] : DTAppRuleDefault;
     if (rule != DTAppRuleOff && rule != DTAppRuleOn) rule = DTAppRuleDefault;
 
     cell.textLabel.text = name;
@@ -1843,6 +1957,7 @@ static void dt_meshpick_didSelectRow(UIViewController *self, SEL _cmd, UITableVi
     (void)self; (void)_cmd;
     [tv deselectRowAtIndexPath:indexPath animated:YES];
     NSInteger pat = dt_meshPatternAtSectionRow(indexPath.section, indexPath.row);
+    if (pat == gModel.meshPattern) return;
     gModel.meshPattern = pat;
     dt_saveIntKey(kDTKeyMeshPattern, pat);
     for (NSIndexPath *vis in tv.indexPathsForVisibleRows) {
