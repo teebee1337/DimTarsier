@@ -10,8 +10,7 @@
 
 <p align="center">
   <a href="https://teebee1337.github.io/">APT Repo</a> &middot;
-  <a href="https://github.com/teebee1337/DimTarsier/releases">Releases</a> &middot;
-  <a href="CHANGELOG.md">Changelog</a>
+  <a href="https://github.com/teebee1337/DimTarsier/releases">Releases</a>
 </p>
 
 <p align="center">
