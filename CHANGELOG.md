@@ -1,8 +1,12 @@
 # Changelog
 
+## 1.4.2 - 2026-12-23 06:26
+
+- Improved rootful packaging compatibility and refreshed documentation.
+
 ## 1.4.1 - 2026-12-23 06:20
 
-- Packaging: added `Icon:` metadata to `control` pointing to the repository icon derived from `DimTarsierHeader@3x.png`.
+- Added package icon metadata for package managers.
 
 ## 1.4.0 - 2026-12-19 18:08
 
