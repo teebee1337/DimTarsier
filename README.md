@@ -10,7 +10,7 @@ Supports both rootless (`iphoneos-arm64`, ElleKit, tested on iPhone 13 Pro, iOS 
 
 ## What you get
 
-Grab the rootless (`iphoneos-arm64`) or rootful (`iphoneos-arm`) `.deb` from the [Releases](https://github.com/teebee1337/DimTarsier/releases) page, install it with Sileo, Zebra or `dpkg -i`, then respring (`sbreload`) and add the toggle in **Settings > Control Center > DimTarsier**. Everything applies live, no respring needed for changes.
+Add the APT repo at [https://teebee1337.github.io/](https://teebee1337.github.io/) in Sileo, Zebra or Cydia (it picks rootless or rootful automatically and delivers updates), or grab the rootless (`iphoneos-arm64`) or rootful (`iphoneos-arm`) `.deb` from the [Releases](https://github.com/teebee1337/DimTarsier/releases) page and install it manually. Respring (`sbreload`) after installing and add the toggle in **Settings > Control Center > DimTarsier**. Everything applies live, no respring needed for changes.
 
 - **12 OLED pixel mesh patterns**, from the 12.5% Staggered Dots up to 88% Pitch Night (plus Horizontal and Vertical Scanlines, or No Mesh if you only want dimming and tint). The 50% 2x2 Block Mesh reduces PenTile color fringing, and 25% Fine Mesh or 33% Diagonal Mesh usually read cleanest for small text.
 - **Pixel shifting for OLED care:** the mesh steps by 1 physical pixel every 15, 30, 60 or 120 seconds so the same subpixels do not stay lit continuously.

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.1 - 2026-12-23 06:20
+
+- Packaging: added `Icon:` metadata to `control` pointing to the repository icon derived from `DimTarsierHeader@3x.png`.
+
 ## 1.4.0 - 2026-12-19 18:08
 
 - Packaging: added rootful (`iphoneos-arm`) build support alongside rootless (`iphoneos-arm64`) by switching `THEOS_PACKAGE_SCHEME` to `?=` across the tweak and subproject Makefiles and adding `/Library/...` bundle path fallbacks in Settings and Control Center.
