@@ -620,6 +620,90 @@ static UIWindowScene *dt_findMainWindowScene(void) {
     return nil;
 }
 
+// The tint backdrop samples the shared window-server group. Left in the
+// hierarchy while hidden, that layer keeps a stale capture registered and
+// Control Center's own blur draws a smeared band (often the green privacy
+// indicator) even after DimTarsier is off. It is created only while a tint
+// is showing and removed as soon as the tint or the overlay goes away.
+static void dt_configureTintBackdropLayer(CALayer *bd) {
+    if (!bd) return;
+    SEL selScale = sel_registerName("setScale:");
+    if ([bd respondsToSelector:selScale]) {
+        ((void (*)(id, SEL, double))objc_msgSend)(bd, selScale, 1.0);
+    }
+    SEL selGlobal = sel_registerName("setUsesGlobalGroupNamespace:");
+    if ([bd respondsToSelector:selGlobal]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(bd, selGlobal, YES);
+    }
+    // Never write the color matrix back into the shared capture other materials read.
+    SEL selInPlace = sel_registerName("setAllowsInPlaceFiltering:");
+    if ([bd respondsToSelector:selInPlace]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(bd, selInPlace, NO);
+    }
+    // An oversized or hidden backdrop must not disable Control Center's blur.
+    SEL selOccluded = sel_registerName("setDisablesOccludedBackdropBlurs:");
+    if ([bd respondsToSelector:selOccluded]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(bd, selOccluded, NO);
+    }
+    SEL selWindowServer = sel_registerName("setWindowServerAware:");
+    if ([bd respondsToSelector:selWindowServer]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(bd, selWindowServer, YES);
+    }
+}
+
+static void dt_detachTintBackdrop(void) {
+    if (!gTintBackdropView) return;
+    UIView *bdv = gTintBackdropView;
+    gTintBackdropView = nil;
+    gAppliedTintMode = -1;
+    gAppliedTintStrength = -1.0;
+    CALayer *bd = bdv.layer;
+    SEL selEnabled = sel_registerName("setEnabled:");
+    SEL selGlobal = sel_registerName("setUsesGlobalGroupNamespace:");
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    bd.filters = nil;
+    if ([bd respondsToSelector:selEnabled]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(bd, selEnabled, NO);
+    }
+    // Leave the shared group before removal so the window server drops our capture
+    // in the same commit, instead of keeping a dead member that other blurs sample.
+    if ([bd respondsToSelector:selGlobal]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(bd, selGlobal, NO);
+    }
+    bdv.frame = CGRectZero;
+    bdv.hidden = YES;
+    [bdv removeFromSuperview];
+    [CATransaction commit];
+}
+
+static UIView *dt_ensureTintBackdrop(void) {
+    if (gTintBackdropView) return gTintBackdropView;
+    if (!gOverlayWindow || !gOverlayWindow.rootViewController) return nil;
+    Class bdvCls = dt_getBackdropViewClass();
+    if (!bdvCls) return nil;
+    UIView *host = gOverlayWindow.rootViewController.view;
+    if (!host) return nil;
+
+    UIView *bdv = [[bdvCls alloc] initWithFrame:gOverlayWindow.bounds];
+    bdv.userInteractionEnabled = NO;
+    bdv.backgroundColor = [UIColor clearColor];
+    bdv.opaque = NO;
+    bdv.hidden = YES;
+    bdv.clipsToBounds = YES;
+    dt_configureTintBackdropLayer(bdv.layer);
+    SEL selEnabled = sel_registerName("setEnabled:");
+    if ([bdv.layer respondsToSelector:selEnabled]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(bdv.layer, selEnabled, NO);
+    }
+    // Behind the dim layer and the pixel mesh.
+    [host insertSubview:bdv atIndex:0];
+    gTintBackdropView = bdv;
+    // New layer has no capture-exclusion mask yet. Force the mask pass to reapply.
+    gAppliedUpdateMask = UINT32_MAX;
+    return bdv;
+}
+
 static void dt_layoutOverlayFrames(BOOL force) {
     if (!gOverlayWindow) return;
     UIScreen *screen = [UIScreen mainScreen];
@@ -639,7 +723,9 @@ static void dt_layoutOverlayFrames(BOOL force) {
 
     gOverlayWindow.frame = screenBounds;
     if (gTintBackdropView) {
-        gTintBackdropView.frame = coverRect;
+        // Window bounds, not the oversized mesh cover. A backdrop whose origin
+        // sits outside the window publishes a shifted sample into the shared group.
+        gTintBackdropView.frame = gOverlayWindow.bounds;
     }
     gDimView.frame = coverRect;
     gMeshView.bounds = CGRectMake(0.0, 0.0, coverRect.size.width, coverRect.size.height);
@@ -681,31 +767,9 @@ static void dt_ensureOverlayWindow(void) {
     CGFloat nativeScale = [UIScreen mainScreen].nativeScale;
     if (nativeScale < 1.0) nativeScale = 1.0;
 
-    // Native UIView backed by CABackdropLayer: scales RGB channels of everything behind
-    // our window without adding any light to #000000 OLED black pixels
-    Class bdvCls = dt_getBackdropViewClass();
-    if (bdvCls) {
-        UIView *bdv = [[bdvCls alloc] initWithFrame:win.bounds];
-        bdv.userInteractionEnabled = NO;
-        bdv.backgroundColor = [UIColor clearColor];
-        bdv.opaque = NO;
-        bdv.hidden = YES;
-        CALayer *bd = bdv.layer;
-        SEL selScale = sel_registerName("setScale:");
-        if ([bd respondsToSelector:selScale]) {
-            ((void (*)(id, SEL, double))objc_msgSend)(bd, selScale, 1.0);
-        }
-        SEL selGlobal = sel_registerName("setUsesGlobalGroupNamespace:");
-        if ([bd respondsToSelector:selGlobal]) {
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(bd, selGlobal, YES);
-        }
-        SEL selEnabled = sel_registerName("setEnabled:");
-        if ([bd respondsToSelector:selEnabled]) {
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(bd, selEnabled, NO);
-        }
-        gTintBackdropView = bdv;
-        [vc.view addSubview:bdv];
-    }
+    // The color-tint CABackdropLayer is created lazily by dt_ensureTintBackdrop
+    // and only while a tint is showing. Inserting it here would leave it in the
+    // shared backdrop group for the rest of the session, which smears Control Center.
 
     gDimView = [[UIView alloc] initWithFrame:win.bounds];
     gDimView.backgroundColor = [UIColor blackColor];
@@ -722,7 +786,6 @@ static void dt_ensureOverlayWindow(void) {
     gMeshView.layer.minificationFilter = kCAFilterNearest;
     gMeshView.layer.allowsEdgeAntialiasing = NO;
 
-    // Tint backdrop sits beneath the dim layer and pixel mesh
     [vc.view addSubview:gDimView];
     [vc.view addSubview:gMeshView];
 
@@ -810,17 +873,7 @@ static void dt_fadeHideFired(void *ctx) {
         if (!gIsActive && gOverlayWindow) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
-            if (gTintBackdropView) {
-                CALayer *bd = gTintBackdropView.layer;
-                SEL selEnabled = sel_registerName("setEnabled:");
-                bd.filters = nil;
-                gTintBackdropView.hidden = YES;
-                if ([bd respondsToSelector:selEnabled]) {
-                    ((void (*)(id, SEL, BOOL))objc_msgSend)(bd, selEnabled, NO);
-                }
-                gAppliedTintMode = -1;
-                gAppliedTintStrength = -1.0;
-            }
+            dt_detachTintBackdrop();
             gOverlayWindow.hidden = YES;
             [CATransaction commit];
         }
@@ -853,6 +906,10 @@ static void dt_applyVisualSettings(void) {
     if (!gSpringBoardReady) return;
 
     if (!gIsActive) {
+        // Drop the backdrop before the fade. Waiting until the window hides leaves
+        // the stale capture in the shared group for the whole fade, and a hidden
+        // window does not reliably unregister it.
+        dt_detachTintBackdrop();
         if (gOverlayWindow && !gOverlayWindow.hidden) {
             CALayer *root = gOverlayWindow.rootViewController.view.layer;
             BOOL instantHide = (UIAccessibilityIsReduceMotionEnabled() || gScreenBlanked);
@@ -892,43 +949,38 @@ static void dt_applyVisualSettings(void) {
         gDimView.alpha = (CGFloat)dimAlpha;
     }
 
-    if (gTintBackdropView) {
+    {
         double strength = gTintIntensity;
         if (!isfinite(strength) || strength < 0.0) strength = 0.0;
         if (strength > 1.0) strength = 1.0;
         NSInteger effectiveTint = (gTintMode == DTTintModeOff || strength <= 0.001) ? DTTintModeOff : gTintMode;
         double effectiveStrength = (effectiveTint == DTTintModeOff) ? 0.0 : strength;
+        BOOL needBackdrop = (effectiveTint != DTTintModeOff);
 
-        if (effectiveTint != gAppliedTintMode || fabs(effectiveStrength - gAppliedTintStrength) > 0.0005) {
-            gAppliedTintMode = effectiveTint;
-            gAppliedTintStrength = effectiveStrength;
-            CALayer *bd = gTintBackdropView.layer;
-            SEL selEnabled = sel_registerName("setEnabled:");
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            if (effectiveTint == DTTintModeOff) {
-                bd.filters = nil;
-                gTintBackdropView.hidden = YES;
-                if ([bd respondsToSelector:selEnabled]) {
-                    ((void (*)(id, SEL, BOOL))objc_msgSend)(bd, selEnabled, NO);
-                }
+        if (!needBackdrop) {
+            if (gTintBackdropView) dt_detachTintBackdrop();
+        } else if (!gTintBackdropView ||
+                   effectiveTint != gAppliedTintMode ||
+                   fabs(effectiveStrength - gAppliedTintStrength) > 0.0005) {
+            UIView *bdv = dt_ensureTintBackdrop();
+            id filter = bdv ? dt_createColorMatrixFilter(effectiveTint, effectiveStrength) : nil;
+            if (!bdv || !filter) {
+                dt_detachTintBackdrop();
             } else {
-                id filter = dt_createColorMatrixFilter(effectiveTint, effectiveStrength);
-                if (filter) {
-                    bd.filters = @[filter];
-                    gTintBackdropView.hidden = NO;
-                    if ([bd respondsToSelector:selEnabled]) {
-                        ((void (*)(id, SEL, BOOL))objc_msgSend)(bd, selEnabled, YES);
-                    }
-                } else {
-                    bd.filters = nil;
-                    gTintBackdropView.hidden = YES;
-                    if ([bd respondsToSelector:selEnabled]) {
-                        ((void (*)(id, SEL, BOOL))objc_msgSend)(bd, selEnabled, NO);
-                    }
+                CALayer *bd = bdv.layer;
+                SEL selEnabled = sel_registerName("setEnabled:");
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                bd.filters = @[filter];
+                bdv.hidden = NO;
+                bdv.frame = gOverlayWindow.bounds;
+                if ([bd respondsToSelector:selEnabled]) {
+                    ((void (*)(id, SEL, BOOL))objc_msgSend)(bd, selEnabled, YES);
                 }
+                [CATransaction commit];
+                gAppliedTintMode = effectiveTint;
+                gAppliedTintStrength = effectiveStrength;
             }
-            [CATransaction commit];
         }
     }
 

@@ -1,6 +1,6 @@
 Package: com.tb.dimtarsier
 Name: DimTarsier
-Version: 1.4.2
+Version: 1.4.3
 Architecture: iphoneos-arm
 Description: Configurable OLED pixel mesh dimmer with pixel shifting, warm/amber/red tint, brightness, Reduce White Point and Night Shift triggers, night schedule, per-app rules, clean screenshots and Control Center toggle. Rootless and rootful builds available.
 Maintainer: tb
