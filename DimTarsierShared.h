@@ -3,6 +3,7 @@
 
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
+#include <math.h>
 
 static const char *const kDTPrefsDomainC       = "com.tb.dimtarsier";
 static const char *const kDTNotifyPrefsChanged = "com.tb.dimtarsier/prefsChanged";
@@ -278,6 +279,110 @@ static inline void dt_writeDouble(CFStringRef domain, const char *keyC, double v
         CFRelease(num);
     }
     CFRelease(key);
+}
+
+static inline NSInteger dt_sanitizeMeshPattern(NSInteger pattern) {
+    return dt_isValidMeshPattern(pattern) ? pattern : DTMeshPatternCheckerboard50;
+}
+
+static inline NSInteger dt_sanitizePixelShiftInterval(NSInteger sec) {
+    if (sec < 10) return 15;
+    if (sec > 300) return 300;
+    return sec;
+}
+
+static inline double dt_sanitizeExtraDimAmount(double v) {
+    if (!isfinite(v) || v < 0.0) return 0.0;
+    if (v > 0.85) return 0.85;
+    return v;
+}
+
+static inline NSInteger dt_sanitizeTintMode(NSInteger mode) {
+    return (mode >= DTTintModeOff && mode <= DTTintModeRed) ? mode : DTTintModeOff;
+}
+
+static inline double dt_sanitizeTintIntensity(double v) {
+    if (!isfinite(v) || v < 0.0) return 0.50;
+    if (v > 1.0) return 1.0;
+    return v;
+}
+
+static inline double dt_sanitizeBrightnessThreshold(double v) {
+    if (!isfinite(v) || v < 0.0) return 0.15;
+    if (v > 0.50) return 0.50;
+    return v;
+}
+
+static inline NSInteger dt_sanitizeScheduleMinutes(NSInteger mins, NSInteger fallback) {
+    return (mins >= 0 && mins < 24 * 60) ? mins : fallback;
+}
+
+typedef struct {
+    BOOL enabled;
+    NSInteger meshPattern;
+    BOOL pixelShiftEnabled;
+    NSInteger pixelShiftInterval;
+    double extraDimAmount;
+    NSInteger tintMode;
+    double tintIntensity;
+    BOOL autoBrightnessEnabled;
+    double brightnessThreshold;
+    BOOL autoReduceWhitePoint;
+    BOOL scheduleEnabled;
+    NSInteger scheduleStartMinutes;
+    NSInteger scheduleEndMinutes;
+    BOOL cleanScreenshots;
+    BOOL shakeToDisable;
+    BOOL disableDuringCalls;
+    BOOL autoNightShift;
+    NSInteger ccMeshCycleMask;
+} DTPrefsValues;
+
+static inline void dt_initDefaultPrefs(DTPrefsValues *out) {
+    if (!out) return;
+    out->enabled               = NO;
+    out->meshPattern           = DTMeshPatternCheckerboard50;
+    out->pixelShiftEnabled     = YES;
+    out->pixelShiftInterval    = 60;
+    out->extraDimAmount        = 0.0;
+    out->tintMode              = DTTintModeOff;
+    out->tintIntensity         = 0.50;
+    out->autoBrightnessEnabled = NO;
+    out->brightnessThreshold   = 0.15;
+    out->autoReduceWhitePoint  = NO;
+    out->scheduleEnabled       = NO;
+    out->scheduleStartMinutes  = 22 * 60;
+    out->scheduleEndMinutes    = 7 * 60;
+    out->cleanScreenshots      = YES;
+    out->shakeToDisable        = YES;
+    out->disableDuringCalls    = YES;
+    out->autoNightShift        = NO;
+    out->ccMeshCycleMask       = dt_defaultCCMeshCycleMask();
+}
+
+static inline void dt_readPrefsValues(CFStringRef domain, DTPrefsValues *out) {
+    if (!out) return;
+    dt_initDefaultPrefs(out);
+    if (!domain) return;
+
+    out->enabled               = dt_readBool(domain, kDTKeyEnabled, out->enabled);
+    out->meshPattern           = dt_sanitizeMeshPattern(dt_readInt(domain, kDTKeyMeshPattern, out->meshPattern));
+    out->pixelShiftEnabled     = dt_readBool(domain, kDTKeyPixelShiftEnabled, out->pixelShiftEnabled);
+    out->pixelShiftInterval    = dt_sanitizePixelShiftInterval(dt_readInt(domain, kDTKeyPixelShiftInterval, out->pixelShiftInterval));
+    out->extraDimAmount        = dt_sanitizeExtraDimAmount(dt_readDouble(domain, kDTKeyExtraDimAmount, out->extraDimAmount));
+    out->tintMode              = dt_sanitizeTintMode(dt_readInt(domain, kDTKeyTintMode, out->tintMode));
+    out->tintIntensity         = dt_sanitizeTintIntensity(dt_readDouble(domain, kDTKeyTintIntensity, out->tintIntensity));
+    out->autoBrightnessEnabled = dt_readBool(domain, kDTKeyAutoBrightness, out->autoBrightnessEnabled);
+    out->brightnessThreshold   = dt_sanitizeBrightnessThreshold(dt_readDouble(domain, kDTKeyBrightnessThreshold, out->brightnessThreshold));
+    out->autoReduceWhitePoint  = dt_readBool(domain, kDTKeyAutoReduceWhitePoint, out->autoReduceWhitePoint);
+    out->scheduleEnabled       = dt_readBool(domain, kDTKeyScheduleEnabled, out->scheduleEnabled);
+    out->scheduleStartMinutes  = dt_sanitizeScheduleMinutes(dt_readInt(domain, kDTKeyScheduleStartMinutes, out->scheduleStartMinutes), 22 * 60);
+    out->scheduleEndMinutes    = dt_sanitizeScheduleMinutes(dt_readInt(domain, kDTKeyScheduleEndMinutes, out->scheduleEndMinutes), 7 * 60);
+    out->cleanScreenshots      = dt_readBool(domain, kDTKeyCleanScreenshots, out->cleanScreenshots);
+    out->shakeToDisable        = dt_readBool(domain, kDTKeyShakeToDisable, out->shakeToDisable);
+    out->disableDuringCalls    = dt_readBool(domain, kDTKeyDisableDuringCalls, out->disableDuringCalls);
+    out->autoNightShift        = dt_readBool(domain, kDTKeyAutoNightShift, out->autoNightShift);
+    out->ccMeshCycleMask       = dt_sanitizeCCMeshCycleMask(dt_readInt(domain, kDTKeyCCMeshCycleMask, out->ccMeshCycleMask));
 }
 
 #endif

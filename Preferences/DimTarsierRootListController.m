@@ -243,26 +243,33 @@ static NSInteger dt_minutesFromDate(NSDate *date) {
     return comps.hour * 60 + comps.minute;
 }
 
+static void dt_copyPrefsValuesToModel(const DTPrefsValues *src) {
+    if (!src) return;
+    gModel.enabled               = src->enabled;
+    gModel.meshPattern           = src->meshPattern;
+    gModel.pixelShiftEnabled     = src->pixelShiftEnabled;
+    gModel.pixelShiftInterval    = src->pixelShiftInterval;
+    gModel.extraDimAmount        = src->extraDimAmount;
+    gModel.tintMode              = src->tintMode;
+    gModel.tintIntensity         = src->tintIntensity;
+    gModel.autoBrightnessEnabled = src->autoBrightnessEnabled;
+    gModel.brightnessThreshold   = src->brightnessThreshold;
+    gModel.autoReduceWhitePoint  = src->autoReduceWhitePoint;
+    gModel.scheduleEnabled       = src->scheduleEnabled;
+    gModel.scheduleStartMinutes  = src->scheduleStartMinutes;
+    gModel.scheduleEndMinutes    = src->scheduleEndMinutes;
+    gModel.cleanScreenshots      = src->cleanScreenshots;
+    gModel.shakeToDisable        = src->shakeToDisable;
+    gModel.disableDuringCalls    = src->disableDuringCalls;
+    gModel.autoNightShift        = src->autoNightShift;
+    gModel.ccMeshCycleMask       = src->ccMeshCycleMask;
+}
+
 static void dt_loadDefaultsIntoModel(void) {
-    gModel.enabled               = NO;
-    gModel.meshPattern           = DTMeshPatternCheckerboard50;
-    gModel.pixelShiftEnabled     = YES;
-    gModel.pixelShiftInterval    = 60;
-    gModel.extraDimAmount        = 0.0;
-    gModel.tintMode              = DTTintModeOff;
-    gModel.tintIntensity         = 0.50;
-    gModel.autoBrightnessEnabled = NO;
-    gModel.brightnessThreshold   = 0.15;
-    gModel.autoReduceWhitePoint  = NO;
-    gModel.scheduleEnabled       = NO;
-    gModel.scheduleStartMinutes  = 22 * 60;
-    gModel.scheduleEndMinutes    = 7 * 60;
-    gModel.cleanScreenshots      = YES;
-    gModel.shakeToDisable        = YES;
-    gModel.disableDuringCalls    = YES;
-    gModel.autoNightShift        = NO;
-    gModel.appRuleCount          = 0;
-    gModel.ccMeshCycleMask       = dt_defaultCCMeshCycleMask();
+    DTPrefsValues defaults;
+    dt_initDefaultPrefs(&defaults);
+    dt_copyPrefsValuesToModel(&defaults);
+    gModel.appRuleCount = 0;
 }
 
 static NSDictionary *dt_readAppRules(CFStringRef domain) {
@@ -294,37 +301,10 @@ static void dt_loadPrefsModel(void) {
     if (!domain) return;
     CFPreferencesAppSynchronize(domain);
 
-    gModel.enabled               = dt_readBool(domain, kDTKeyEnabled, NO);
-    gModel.meshPattern           = dt_readInt(domain, kDTKeyMeshPattern, DTMeshPatternCheckerboard50);
-    gModel.pixelShiftEnabled     = dt_readBool(domain, kDTKeyPixelShiftEnabled, YES);
-    gModel.pixelShiftInterval    = dt_readInt(domain, kDTKeyPixelShiftInterval, 60);
-    gModel.extraDimAmount        = dt_readDouble(domain, kDTKeyExtraDimAmount, 0.0);
-    gModel.tintMode              = dt_readInt(domain, kDTKeyTintMode, DTTintModeOff);
-    gModel.tintIntensity         = dt_readDouble(domain, kDTKeyTintIntensity, 0.50);
-    gModel.autoBrightnessEnabled = dt_readBool(domain, kDTKeyAutoBrightness, NO);
-    gModel.brightnessThreshold   = dt_readDouble(domain, kDTKeyBrightnessThreshold, 0.15);
-    gModel.autoReduceWhitePoint  = dt_readBool(domain, kDTKeyAutoReduceWhitePoint, NO);
-    gModel.scheduleEnabled       = dt_readBool(domain, kDTKeyScheduleEnabled, NO);
-    gModel.scheduleStartMinutes  = dt_readInt(domain, kDTKeyScheduleStartMinutes, 22 * 60);
-    gModel.scheduleEndMinutes    = dt_readInt(domain, kDTKeyScheduleEndMinutes, 7 * 60);
-    gModel.cleanScreenshots      = dt_readBool(domain, kDTKeyCleanScreenshots, YES);
-    gModel.shakeToDisable        = dt_readBool(domain, kDTKeyShakeToDisable, YES);
-    gModel.disableDuringCalls    = dt_readBool(domain, kDTKeyDisableDuringCalls, YES);
-    gModel.autoNightShift        = dt_readBool(domain, kDTKeyAutoNightShift, NO);
-    if (!dt_isValidMeshPattern(gModel.meshPattern)) gModel.meshPattern = DTMeshPatternCheckerboard50;
-    if (gModel.pixelShiftInterval < 10) gModel.pixelShiftInterval = 15;
-    if (gModel.pixelShiftInterval > 300) gModel.pixelShiftInterval = 300;
-    if (gModel.tintMode < DTTintModeOff || gModel.tintMode > DTTintModeRed) gModel.tintMode = DTTintModeOff;
-    if (!isfinite(gModel.extraDimAmount) || gModel.extraDimAmount < 0.0) gModel.extraDimAmount = 0.0;
-    if (gModel.extraDimAmount > 0.85) gModel.extraDimAmount = 0.85;
-    if (!isfinite(gModel.tintIntensity) || gModel.tintIntensity < 0.0) gModel.tintIntensity = 0.50;
-    if (gModel.tintIntensity > 1.0) gModel.tintIntensity = 1.0;
-    if (!isfinite(gModel.brightnessThreshold) || gModel.brightnessThreshold < 0.0) gModel.brightnessThreshold = 0.15;
-    if (gModel.brightnessThreshold > 0.50) gModel.brightnessThreshold = 0.50;
-    if (gModel.scheduleStartMinutes < 0 || gModel.scheduleStartMinutes >= 24 * 60) gModel.scheduleStartMinutes = 22 * 60;
-    if (gModel.scheduleEndMinutes < 0 || gModel.scheduleEndMinutes >= 24 * 60) gModel.scheduleEndMinutes = 7 * 60;
-    gModel.appRuleCount          = (NSInteger)dt_readAppRules(domain).count;
-    gModel.ccMeshCycleMask       = dt_sanitizeCCMeshCycleMask(dt_readInt(domain, kDTKeyCCMeshCycleMask, dt_defaultCCMeshCycleMask()));
+    DTPrefsValues prefs;
+    dt_readPrefsValues(domain, &prefs);
+    dt_copyPrefsValuesToModel(&prefs);
+    gModel.appRuleCount = (NSInteger)dt_readAppRules(domain).count;
 
     CFRelease(domain);
 }
@@ -983,9 +963,30 @@ enum {
     kSecCount
 };
 
-static BOOL dt_isDisplayZoomed(void) {
+typedef NS_ENUM(NSInteger, DTDisplayScaleMode) {
+    DTDisplayScaleNative = 0,
+    DTDisplayScaleZoomed = 1,
+    DTDisplayScaleDownsampled = 2,
+};
+
+static DTDisplayScaleMode dt_displayScaleMode(void) {
     UIScreen *screen = [UIScreen mainScreen];
-    return fabs(screen.nativeScale - screen.scale) > 0.01;
+    CGFloat nativeScale = screen.nativeScale;
+    CGFloat scale = screen.scale;
+    if (nativeScale > scale + 0.01) {
+        return DTDisplayScaleZoomed;
+    }
+    if (fabs(nativeScale - scale) > 0.01) {
+        // 6s/7/8 Plus (1080x1920 physical) stays below 3.0 even in Display Zoom (2.88 vs 2.61 Standard)
+        CGRect nb = screen.nativeBounds;
+        CGFloat minPx = MIN(nb.size.width, nb.size.height);
+        CGFloat maxPx = MAX(nb.size.width, nb.size.height);
+        if (fabs(minPx - 1080.0) < 1.0 && fabs(maxPx - 1920.0) < 1.0 && nativeScale > 2.75) {
+            return DTDisplayScaleZoomed;
+        }
+        return DTDisplayScaleDownsampled;
+    }
+    return DTDisplayScaleNative;
 }
 
 static NSInteger dt_numberOfSections(id self, SEL _cmd, UITableView *tv) {
@@ -1028,9 +1029,15 @@ static NSString *dt_titleForFooter(id self, SEL _cmd, UITableView *tv, NSInteger
         case kSecQuick:
             return dt_str("All changes apply live without respringing. Shake your iPhone twice to turn DimTarsier off immediately if the screen becomes too dark to read.");
         case kSecMesh: {
-            NSString *base = dt_isDisplayZoomed()
-                ? dt_str("Display Zoom is on, so iOS scales the screen and the mesh can no longer line up 1:1 with physical pixels. Expect moire or uneven texture. Switch to Standard in Settings > Display & Brightness > Display Zoom for the cleanest result.")
-                : dt_str("Pure #000000 pixels switch off at 1:1 native OLED resolution while keeping colors accurate.");
+            DTDisplayScaleMode scaleMode = dt_displayScaleMode();
+            NSString *base = nil;
+            if (scaleMode == DTDisplayScaleZoomed) {
+                base = dt_str("Display Zoom is on, so iOS scales the screen and the mesh can no longer line up 1:1 with physical pixels. Expect moire or uneven texture. Switch to Standard in Settings > Display & Brightness > Display Zoom for the cleanest result.");
+            } else if (scaleMode == DTDisplayScaleDownsampled) {
+                base = dt_str("This display downscales rendering even in Standard mode, so the mesh cannot align 1:1 with physical pixels and may show mild moire. 50% 2x2 Block Mesh or Extra Dimming usually looks cleanest here.");
+            } else {
+                base = dt_str("Pure #000000 pixels switch off at 1:1 native OLED resolution while keeping colors accurate.");
+            }
             if (!dt_readLiveActive()) {
                 return [base stringByAppendingString:dt_str(" DimTarsier is currently off; enable it above to preview mesh changes.")];
             }

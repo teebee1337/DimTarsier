@@ -59,6 +59,7 @@ notifyutil -g com.tb.dimtarsier/stateChanged
 
 - On diamond PenTile OLED panels, the 50% and 75% meshes can make very small text look slightly textured. Try 25% Fine Mesh or 33% Diagonal Mesh first.
 - With Display Zoom enabled, iOS scales the screen so the mesh cannot align 1:1 with physical pixels. Settings warns when Display Zoom is detected; Standard zoom gives the cleanest result.
+- On displays that always downsample rendering even in Standard mode (such as iPhone 12/13 mini and Plus models), the mesh cannot align 1:1 with physical pixels. 50% 2x2 Block Mesh or Extra Dimming usually looks cleanest there.
 - Protected DRM video layers (such as Apple TV+ or Netflix) may occasionally render independently of the system overlay.
 
 ## Building

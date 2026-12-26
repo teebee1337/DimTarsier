@@ -114,6 +114,11 @@ static NSInteger gShakeSpikeCount = 0;
 static double gShakeLastSignX = 0.0;
 static double gShakeLastSignY = 0.0;
 static double gShakeLastSignZ = 0.0;
+static BOOL gShakeGravityInit = NO;
+static NSTimeInterval gShakeLastTimestamp = 0.0;
+static double gShakeGravX = 0.0;
+static double gShakeGravY = 0.0;
+static double gShakeGravZ = 0.0;
 
 static void dt_updateStateAndOverlay(void);
 static void dt_applyVisualSettings(void);
@@ -1080,7 +1085,7 @@ static void dt_pixelShiftTimerFired(void *ctx) {
     (void)ctx;
     @autoreleasepool {
         if (!gIsActive || !gPixelShiftEnabled || gMeshPattern == DTMeshPatternNone) return;
-        gShiftStep++;
+        gShiftStep = (gShiftStep + 1) % 48;
         dt_applyPixelShiftTransform();
     }
 }
@@ -1118,32 +1123,35 @@ static void dt_shakeTimerFired(void *ctx) {
     (void)ctx;
     @autoreleasepool {
         CMMotionManager *mm = gMotionManager;
-        if (!mm) return;
-        double spikeX = 0.0;
-        double spikeY = 0.0;
-        double spikeZ = 0.0;
-        double threshold = 2.35;
-        double reversalDot = -2.0;
-        if (mm.isDeviceMotionActive) {
-            CMDeviceMotion *motion = mm.deviceMotion;
-            if (!motion) return;
-            CMAcceleration ua = motion.userAcceleration;
-            spikeX = ua.x;
-            spikeY = ua.y;
-            spikeZ = ua.z;
-            // Gravity is removed, so vertical and horizontal shakes are symmetric
-            threshold = 1.35;
-            reversalDot = -1.0;
-        } else if (mm.isAccelerometerActive) {
-            CMAccelerometerData *data = mm.accelerometerData;
-            if (!data) return;
-            CMAcceleration a = data.acceleration;
-            spikeX = a.x;
-            spikeY = a.y;
-            spikeZ = a.z;
-        } else {
+        if (!mm || !mm.isAccelerometerActive) return;
+        CMAccelerometerData *data = mm.accelerometerData;
+        if (!data) return;
+        if (gShakeGravityInit && data.timestamp == gShakeLastTimestamp) return;
+        gShakeLastTimestamp = data.timestamp;
+
+        CMAcceleration a = data.acceleration;
+        if (!gShakeGravityInit) {
+            gShakeGravX = a.x;
+            gShakeGravY = a.y;
+            gShakeGravZ = a.z;
+            gShakeGravityInit = YES;
             return;
         }
+
+        // First-order low-pass gravity estimate (alpha = 0.80 at 20 Hz, ~0.8 Hz cutoff)
+        // removes gravity on all axes so vertical and horizontal shakes stay symmetric
+        // without powering on the gyroscope.
+        const double alpha = 0.80;
+        gShakeGravX = alpha * gShakeGravX + (1.0 - alpha) * a.x;
+        gShakeGravY = alpha * gShakeGravY + (1.0 - alpha) * a.y;
+        gShakeGravZ = alpha * gShakeGravZ + (1.0 - alpha) * a.z;
+
+        double spikeX = a.x - gShakeGravX;
+        double spikeY = a.y - gShakeGravY;
+        double spikeZ = a.z - gShakeGravZ;
+        const double threshold = 1.20;
+        const double reversalDot = -0.85;
+
         double dot = spikeX * gShakeLastSignX + spikeY * gShakeLastSignY + spikeZ * gShakeLastSignZ;
         double mag2 = spikeX * spikeX + spikeY * spikeY + spikeZ * spikeZ;
         if (mag2 > (threshold * threshold)) {
@@ -1183,13 +1191,8 @@ static void dt_shakeStartOnQueue(void *ctx) {
         if (!gMotionManager) {
             gMotionManager = [[CMMotionManager alloc] init];
         }
-        if (gMotionManager.isDeviceMotionAvailable) {
-            if (!gMotionManager.isDeviceMotionActive) {
-                gMotionManager.deviceMotionUpdateInterval = 1.0 / 25.0;
-                [gMotionManager startDeviceMotionUpdates];
-            }
-        } else if (gMotionManager.isAccelerometerAvailable && !gMotionManager.isAccelerometerActive) {
-            gMotionManager.accelerometerUpdateInterval = 1.0 / 25.0;
+        if (gMotionManager.isAccelerometerAvailable && !gMotionManager.isAccelerometerActive) {
+            gMotionManager.accelerometerUpdateInterval = 1.0 / 20.0;
             [gMotionManager startAccelerometerUpdates];
         }
         gShakeSpikeCount = 0;
@@ -1197,25 +1200,30 @@ static void dt_shakeStartOnQueue(void *ctx) {
         gShakeLastSignX = 0.0;
         gShakeLastSignY = 0.0;
         gShakeLastSignZ = 0.0;
+        gShakeGravityInit = NO;
+        gShakeLastTimestamp = 0.0;
+        gShakeGravX = 0.0;
+        gShakeGravY = 0.0;
+        gShakeGravZ = 0.0;
     }
 }
 
 static void dt_shakeStopOnQueue(void *ctx) {
     (void)ctx;
     @autoreleasepool {
-        if (gMotionManager) {
-            if (gMotionManager.isDeviceMotionActive) {
-                [gMotionManager stopDeviceMotionUpdates];
-            }
-            if (gMotionManager.isAccelerometerActive) {
-                [gMotionManager stopAccelerometerUpdates];
-            }
+        if (gMotionManager && gMotionManager.isAccelerometerActive) {
+            [gMotionManager stopAccelerometerUpdates];
         }
         gShakeSpikeCount = 0;
         gLastShakeSpikeTime = 0.0;
         gShakeLastSignX = 0.0;
         gShakeLastSignY = 0.0;
         gShakeLastSignZ = 0.0;
+        gShakeGravityInit = NO;
+        gShakeLastTimestamp = 0.0;
+        gShakeGravX = 0.0;
+        gShakeGravY = 0.0;
+        gShakeGravZ = 0.0;
     }
 }
 
@@ -1308,7 +1316,7 @@ static void dt_updateTimers(void) {
     }
 
     // CoreMotion shake-to-disable: ONLY active while DimTarsier is ON and screen is awake.
-    // Start, stop and 25 Hz polling all run on gShakeQueue so CMMotionManager stays single-threaded.
+    // Start, stop and 20 Hz accelerometer polling all run on gShakeQueue so CMMotionManager stays single-threaded.
     BOOL needShake = (gIsActive && !gScreenBlanked && gShakeToDisable);
     if (needShake) {
         if (!gShakeQueue) {
@@ -1321,8 +1329,8 @@ static void dt_updateTimers(void) {
                 dispatch_async_f(gShakeQueue, NULL, dt_shakeStartOnQueue);
                 dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gShakeQueue);
                 if (t) {
-                    uint64_t nsec = 40ULL * NSEC_PER_MSEC; // 25 Hz matching sensor rate, 10 ms coalescing leeway
-                    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, (int64_t)nsec), nsec, 10ULL * NSEC_PER_MSEC);
+                    uint64_t nsec = 50ULL * NSEC_PER_MSEC; // 20 Hz matching accelerometer rate, 15 ms coalescing leeway
+                    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, (int64_t)nsec), nsec, 15ULL * NSEC_PER_MSEC);
                     dispatch_source_set_event_handler_f(t, dt_shakeTimerFired);
                     dispatch_resume(t);
                     gShakeTimer = t;
@@ -1384,37 +1392,26 @@ static void dt_reloadPreferences(void) {
     BOOL prevTriggerSchedule = gScheduleEnabled;
     BOOL prevTriggerNightShift = gAutoNightShift;
     BOOL prevDisableDuringCalls = gDisableDuringCalls;
-    gManualEnabled          = dt_readBool(domain, kDTKeyEnabled, NO);
-    gMeshPattern            = dt_readInt(domain, kDTKeyMeshPattern, DTMeshPatternCheckerboard50);
-    gPixelShiftEnabled      = dt_readBool(domain, kDTKeyPixelShiftEnabled, YES);
-    gPixelShiftInterval     = dt_readInt(domain, kDTKeyPixelShiftInterval, 60);
-    gExtraDimAmount         = dt_readDouble(domain, kDTKeyExtraDimAmount, 0.0);
-    gTintMode               = dt_readInt(domain, kDTKeyTintMode, DTTintModeOff);
-    gTintIntensity          = dt_readDouble(domain, kDTKeyTintIntensity, 0.50);
-    gAutoBrightnessEnabled  = dt_readBool(domain, kDTKeyAutoBrightness, NO);
-    gBrightnessThreshold    = dt_readDouble(domain, kDTKeyBrightnessThreshold, 0.15);
-    gAutoReduceWhitePoint   = dt_readBool(domain, kDTKeyAutoReduceWhitePoint, NO);
-    gScheduleEnabled        = dt_readBool(domain, kDTKeyScheduleEnabled, NO);
-    gScheduleStartMinutes   = dt_readInt(domain, kDTKeyScheduleStartMinutes, 22 * 60);
-    gScheduleEndMinutes     = dt_readInt(domain, kDTKeyScheduleEndMinutes, 7 * 60);
-    gCleanScreenshots       = dt_readBool(domain, kDTKeyCleanScreenshots, YES);
-    gShakeToDisable         = dt_readBool(domain, kDTKeyShakeToDisable, YES);
-    gDisableDuringCalls     = dt_readBool(domain, kDTKeyDisableDuringCalls, YES);
-    gAutoNightShift         = dt_readBool(domain, kDTKeyAutoNightShift, NO);
-    gCCMeshCycleMask        = dt_sanitizeCCMeshCycleMask(dt_readInt(domain, kDTKeyCCMeshCycleMask, dt_defaultCCMeshCycleMask()));
-
-    if (!dt_isValidMeshPattern(gMeshPattern)) gMeshPattern = DTMeshPatternCheckerboard50;
-    if (gPixelShiftInterval < 10) gPixelShiftInterval = 15;
-    if (gPixelShiftInterval > 300) gPixelShiftInterval = 300;
-    if (gTintMode < DTTintModeOff || gTintMode > DTTintModeRed) gTintMode = DTTintModeOff;
-    if (!isfinite(gExtraDimAmount) || gExtraDimAmount < 0.0) gExtraDimAmount = 0.0;
-    if (gExtraDimAmount > 0.85) gExtraDimAmount = 0.85;
-    if (!isfinite(gTintIntensity) || gTintIntensity < 0.0) gTintIntensity = 0.50;
-    if (gTintIntensity > 1.0) gTintIntensity = 1.0;
-    if (!isfinite(gBrightnessThreshold) || gBrightnessThreshold < 0.0) gBrightnessThreshold = 0.15;
-    if (gBrightnessThreshold > 0.50) gBrightnessThreshold = 0.50;
-    if (gScheduleStartMinutes < 0 || gScheduleStartMinutes >= 24 * 60) gScheduleStartMinutes = 22 * 60;
-    if (gScheduleEndMinutes < 0 || gScheduleEndMinutes >= 24 * 60) gScheduleEndMinutes = 7 * 60;
+    DTPrefsValues prefs;
+    dt_readPrefsValues(domain, &prefs);
+    gManualEnabled          = prefs.enabled;
+    gMeshPattern            = prefs.meshPattern;
+    gPixelShiftEnabled      = prefs.pixelShiftEnabled;
+    gPixelShiftInterval     = prefs.pixelShiftInterval;
+    gExtraDimAmount         = prefs.extraDimAmount;
+    gTintMode               = prefs.tintMode;
+    gTintIntensity          = prefs.tintIntensity;
+    gAutoBrightnessEnabled  = prefs.autoBrightnessEnabled;
+    gBrightnessThreshold    = prefs.brightnessThreshold;
+    gAutoReduceWhitePoint   = prefs.autoReduceWhitePoint;
+    gScheduleEnabled        = prefs.scheduleEnabled;
+    gScheduleStartMinutes   = prefs.scheduleStartMinutes;
+    gScheduleEndMinutes     = prefs.scheduleEndMinutes;
+    gCleanScreenshots       = prefs.cleanScreenshots;
+    gShakeToDisable         = prefs.shakeToDisable;
+    gDisableDuringCalls     = prefs.disableDuringCalls;
+    gAutoNightShift         = prefs.autoNightShift;
+    gCCMeshCycleMask        = prefs.ccMeshCycleMask;
 
     CFStringRef rulesKey = CFStringCreateWithCString(kCFAllocatorDefault, kDTKeyAppRules, kCFStringEncodingUTF8);
     if (rulesKey) {
@@ -1615,8 +1612,11 @@ static void dt_mainScreenBlankedChanged(void *ctx) {
             gWakeRecheckGen++;
             dt_updateTimers();
         } else {
-            // Timers do not fire while asleep: re-check schedule, brightness and Night Shift on wake,
-            // applying the overlay immediately with no fade-in so the screen never flashes bright
+            // Timers do not fire while asleep: advance pixel shift on wake so short sessions
+            // still rotate OLED subpixels, and re-check triggers with no fade-in flash
+            if (gPixelShiftEnabled && gMeshPattern != DTMeshPatternNone) {
+                gShiftStep = (gShiftStep + 1) % 48;
+            }
             gSkipNextFadeIn = YES;
             gWakeBrightnessGuard = YES;
             dt_updateStateAndOverlay();

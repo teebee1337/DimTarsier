@@ -236,15 +236,11 @@ static void dtcc_syncVCState(UIViewController *vc) {
     CFStringRef domain = CFStringCreateWithCString(kCFAllocatorDefault, kDTPrefsDomainC, kCFStringEncodingUTF8);
     if (domain) {
         CFPreferencesAppSynchronize(domain);
-        dim = dt_readDouble(domain, kDTKeyExtraDimAmount, 0.0);
-        tint = dt_readInt(domain, kDTKeyTintMode, DTTintModeOff);
-        mesh = dt_readInt(domain, kDTKeyMeshPattern, DTMeshPatternCheckerboard50);
+        dim = dt_sanitizeExtraDimAmount(dt_readDouble(domain, kDTKeyExtraDimAmount, 0.0));
+        tint = dt_sanitizeTintMode(dt_readInt(domain, kDTKeyTintMode, DTTintModeOff));
+        mesh = dt_sanitizeMeshPattern(dt_readInt(domain, kDTKeyMeshPattern, DTMeshPatternCheckerboard50));
         CFRelease(domain);
     }
-    if (!isfinite(dim) || dim < 0.0) dim = 0.0;
-    if (dim > 0.85) dim = 0.85;
-    if (tint < DTTintModeOff || tint > DTTintModeRed) tint = DTTintModeOff;
-    if (!dt_isValidMeshPattern(mesh)) mesh = DTMeshPatternCheckerboard50;
 
     UIControl *slider = objc_getAssociatedObject(vc, &kSliderKey);
     BOOL sliderBusy = (slider && slider.tracking) || gCCSliderFlushPending;
@@ -717,8 +713,7 @@ static void dtvc_tintBtnTapped(UIViewController *self, SEL _cmd, UIButton *sende
     CFStringRef domain = CFStringCreateWithCString(kCFAllocatorDefault, kDTPrefsDomainC, kCFStringEncodingUTF8);
     if (domain) {
         CFPreferencesAppSynchronize(domain);
-        cur = dt_readInt(domain, kDTKeyTintMode, DTTintModeOff);
-        if (cur < DTTintModeOff || cur > DTTintModeRed) cur = DTTintModeOff;
+        cur = dt_sanitizeTintMode(dt_readInt(domain, kDTKeyTintMode, DTTintModeOff));
         nextTint = (cur + 1) % 4;
         dt_writeInt(domain, kDTKeyTintMode, nextTint);
         if (nextTint != DTTintModeOff) {
@@ -751,8 +746,7 @@ static void dtvc_meshBtnTapped(UIViewController *self, SEL _cmd, UIButton *sende
     CFStringRef domain = CFStringCreateWithCString(kCFAllocatorDefault, kDTPrefsDomainC, kCFStringEncodingUTF8);
     if (domain) {
         CFPreferencesAppSynchronize(domain);
-        cur = dt_readInt(domain, kDTKeyMeshPattern, DTMeshPatternCheckerboard50);
-        if (!dt_isValidMeshPattern(cur)) cur = DTMeshPatternCheckerboard50;
+        cur = dt_sanitizeMeshPattern(dt_readInt(domain, kDTKeyMeshPattern, DTMeshPatternCheckerboard50));
         mask = dt_sanitizeCCMeshCycleMask(dt_readInt(domain, kDTKeyCCMeshCycleMask, mask));
         next = dt_nextCCMeshPattern(cur, mask);
         if (next != cur) {
